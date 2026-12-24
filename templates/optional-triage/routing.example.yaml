@@ -1,0 +1,19 @@
+# 消息分诊官路由表示例（复制为目标 Bot 目录下的 routing.yaml 后填写；含个人身份，切勿提交公开仓库）
+version: 2
+
+identity:
+  my_name: "你的姓名"
+  my_user_id: "你的用户ID"
+  my_role: "后端开发（按你的实际职责填写）"
+  my_modules:
+    - "示例模块A 后端"
+    - "示例模块B 后端"
+  not_my_responsibility:
+    - "前端页面样式、组件与交互逻辑修改"
+    - "明确 @ 其他同事跟进的事项"
+
+global:
+  enabled: false
+  default_mode: "observe"
+
+routes: []

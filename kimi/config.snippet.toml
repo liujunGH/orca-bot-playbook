@@ -1,0 +1,4 @@
+# 追加到 ~/.kimi-code/config.toml 末尾（若已有 [loop_control] 段则只合并 compaction_trigger_ratio 一行）
+# 作用：把上下文自动压缩触发点调到上下文窗口的 75%，避免默认过早压缩丢失关键现场。仅对新启动的会话生效。
+[loop_control]
+compaction_trigger_ratio = 0.75

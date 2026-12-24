@@ -1,0 +1,4 @@
+interface:
+  display_name: "多代理模式"
+  short_description: "按通用角色契约识别独立任务并编排当前运行时可用的子代理"
+  default_prompt: "使用 $multi-agent-mode 识别可独立推进分支，按通用角色契约和当前运行时适配编排子代理，并执行结果质量门禁。"
