@@ -56,15 +56,22 @@
 | `kimi/config.snippet.toml` | 自动压缩阈值 `compaction_trigger_ratio = 0.75` 片段 | 只含非敏感片段，绝不含 API Key |
 | `skills/multi-agent-mode/` | 多代理委派 Skill（含各运行时适配文档） | 自包含目录（非软链） |
 | `skills/dingtalk-watch/` | `dingtalk-watch` Skill（`SKILL.md` + `scripts/watch.py`） | 配合钉钉监听 Fork 插件做直达监听 |
-| `scripts/apply-templates.sh` | 模板应用脚本（按 `bot.json` 的 `name` 匹配目录、自动备份、不覆盖已有记忆） | 见下方用法 |
+| `scripts/apply_templates.py` + `apply-templates.sh` | 跨平台（Python）与 Bash 两版模板应用脚本（按 `bot.json` 的 `name` 匹配目录、自动备份、不覆盖已有记忆） | 见下方用法 |
 
 **刻意没有打包的内容**：各 Bot 现有的 `MEMORY.md` 记忆条目、`memory/journal/`、`locks.md` 里的在途锁记录、`state/` 运行状态、`routing.yaml` 里的真实个人身份、含预设账号凭据的内部 Skill、以及绑定公司内网的 WOS/DB 查询 Skill。
 
 ## 4. 复刻落地步骤
 
-### 前置要求
-- macOS / Linux，已安装 Orca（钉钉插件要求 Orca ≥ 1.4.311）与 Kimi Code CLI（`kimi`）。
-- 可选：官方钉钉 `dws` CLI（仅在使用钉钉监听时需要，且需 `dws` 已登录）、浏览器 Skill（如 `ego-browser`，用于页面验收）。
+### 前置要求与平台支持
+- 基础要求：已安装 Orca（≥ 1.4.248；项目记忆插件要求 ≥ 1.4.248，钉钉插件要求 ≥ 1.4.311）与 Kimi Code CLI（`kimi`），以及 Python 3（跑安装脚本用）。
+- 官方钉钉 `dws` CLI（**仅在使用钉钉监听时需要**，且需已登录）与浏览器 Skill（如 `ego-browser`，可选）不影响核心编排。
+
+| 模块 | macOS / Linux | Windows |
+|---|---|---|
+| 全部 Bot `SOUL.md` / `MEMORY.md` 模板、6 个 Kimi 子代理、多 Agent 编排 | 支持 | **支持**（模板与提示词跟操作系统无关） |
+| 安装脚本 | `python3 scripts/apply_templates.py`（也可用原 `apply-templates.sh`） | **`python scripts/apply_templates.py`**（纯 Python 跨平台，不依赖 Bash） |
+| 项目记忆插件 `project-memory` | 支持 | **支持**（插件源码已适配 Windows `%APPDATA%` 路径与 `.exe/.cmd` 命令解析） |
+| 钉钉实时监听插件 + `dingtalk-watch` | 支持（本分支推荐 `dev load`） | **代码具备跨平台条件，但上游未实测**：可执行文件解析已适配 `PATHEXT` 优先找 `dws.exe`（原生二进制可直接运行），休眠唤醒检测用的是纯 JS 定时器漂移（跨平台通用）。唯一差异是作者标注了 `Windows is unverified`、停止监听时 Windows 为硬杀子进程（直接子进程无孤儿句柄风险，影响很小）。我们的 Fork 分支与 `watch.py` 已补齐 Windows 子进程隐藏控制台窗口参数（`windowsHide` / `CREATE_NO_WINDOW`，遇到 `.cmd`/`.bat` 自动经隐藏 `cmd` 调用，不弹黑窗口）。Windows 用户**可以安装试用**，按下方验证清单实测通过后再正式使用 |
 
 ### 第 1 步：安装配套插件（按需）
 **A. 项目共享记忆插件 `orca-project-memory`（公开仓库，正式安装即可）**
@@ -84,13 +91,22 @@ orca plugin dev load "$PWD"
 ```
 > 注意：必须用 `feat/direct-chat-and-atomic-rules` 分支（包含直达 Chat、到期停用、原子规则热更新等能力）；上游 default 分支的 v0.1.6 tag 不含这些规则接口。我们已把这些能力作为 PR 提交给上游作者审查（见 `https://github.com/wds980312/orca-dingtalk-copilot/pull/2`）；若未来上游正式版本合并了这些能力，可直接换装上游社区原版插件。`watch.py` 会自动发现插件 key（支持 `--plugin-key` 或 `DINGTALK_COPILOT_PLUGIN_KEY` 覆盖）；若你用 `plugin install` 正式安装了插件，也可直接打开 Orca 的「钉钉个人副驾驶」面板在界面上管理规则（面板不受 dev 限制）。面板侧主动回复遵循插件默认的 `【AI助手回复，非本人】` 标识。
 
+**Windows 用户 `dev load` 后的 5 步快速验证清单**：① 确认 `dws` 已登录（能正常执行 `dws contact` 类查询命令）；② 打开「钉钉个人副驾驶」面板确认插件状态正常无报错；③ 在一个测试群挂一条 `mode=exec` 的测试规则并启动监听，看规则行状态是否变为 `ready`；④ 用小号或同事账号在测试群发一条命中关键词的消息，确认当前 Chat 被唤醒收到；⑤ 停用该规则，确认监听状态停止。以上全部通过即可正常使用 `dingtalk-watch` 直达监听；若第②或第③步报错，把面板诊断信息反馈给 Fork 分支排查，不影响其他 Bot 模板使用。
+> Windows 小贴士：如果 Bot 在 Windows 上自己写 Node 脚本调后台命令（如 `dws`、`git`、`orca`），记得给 `spawn`/`exec` 加上 `windowsHide: true`，否则后台进程默认会弹出黑色 cmd 窗口。
+
+
 ### 第 2 步：安装 Kimi 子代理、全局规则与自写 Skills
 ```bash
-./scripts/apply-templates.sh --install-kimi --install-skills
+# macOS / Linux
+python3 scripts/apply_templates.py --install-kimi --install-skills
+
+# Windows（PowerShell 或 CMD）
+python scripts/apply_templates.py --install-kimi --install-skills
 ```
+（用 Bash 的环境也可以继续跑 `./scripts/apply-templates.sh`，两个脚本逻辑与保护规则完全一致。）
 > Kimi Code 用户直接用脚本装进 `~/.kimi-code/agents/` 的 6 个角色文件即可，无需运行 `multi-agent-mode/scripts/sync-agent-roles.py`（那是给装有 ZCode/Claude/Codex 等多运行时环境批量同步用的）。
 
-然后手动把 `kimi/config.snippet.toml` 里的 `[loop_control]` 片段合并到 `~/.kimi-code/config.toml`（本脚本刻意不改你的 `config.toml`，避免碰模型供应商和密钥配置）。
+然后手动把 `kimi/config.snippet.toml` 里的 `[loop_control]` 片段合并到 `~/.kimi-code/config.toml`（脚本刻意不改你的 `config.toml`，避免碰模型供应商和密钥配置）。
 
 ### 第 3 步：在 Orca 中创建 Bot（必须走 UI 卡片确认）
 在 Orca 界面手动新建 Bot，或让已有的规划师 Bot 发起创建卡片：
@@ -101,13 +117,15 @@ orca plugin dev load "$PWD"
 按 Bot 在 Orca 里的**实际名称**执行（脚本会读 `~/.orca/bots/*/bot.json` 找到真实目录，不关心目录叫 `bot-3` 还是别的）：
 
 ```bash
-./scripts/apply-templates.sh --role planner --bot-name "规划师"
-./scripts/apply-templates.sh --role qa-reviewer --bot-name "质检官"
-./scripts/apply-templates.sh --role release-manager --bot-name "发布官"
-./scripts/apply-templates.sh --role daily-assistant --bot-name "日常助手"
+# macOS / Linux 用 python3；Windows 把开头的 python3 换成 python 即可
+python3 scripts/apply_templates.py --role planner --bot-name "规划师"
+python3 scripts/apply_templates.py --role qa-reviewer --bot-name "质检官"
+python3 scripts/apply_templates.py --role release-manager --bot-name "发布官"
+python3 scripts/apply_templates.py --role daily-assistant --bot-name "日常助手"
 
 # 项目交付 Bot：按你的项目替换名称和仓库路径（以下仅为示例）
-./scripts/apply-templates.sh \
+# Windows 示例：--backend-repo "D:/work/order-service" --frontend-repo "D:/work/order-service-web"
+python3 scripts/apply_templates.py \
   --role project-delivery --bot-name "订单交付" \
   --project-name "订单中心" \
   --backend-repo "$HOME/work/order-service" \
@@ -119,7 +137,7 @@ orca plugin dev load "$PWD"
 - 覆盖 `SOUL.md` 前自动备份为 `SOUL.md.bak-<时间戳>`；
 - **绝不覆盖**目标已有的 `MEMORY.md`、`locks.md` 和 `routing.yaml`（首次缺文件时才写入空白模板）；
 - **绝不修改** Orca 托管的 `AGENTS.md`、`CLAUDE.md`、`bot.json`；
-- 可用 `ORCA_BOTS_DIR=/tmp/test-bots ./scripts/apply-templates.sh ...` 在临时目录先演练。
+- 可用 `ORCA_BOTS_DIR` 环境变量指向临时测试目录先演练（Windows PowerShell 用 `$env:ORCA_BOTS_DIR="D:/temp/test-bots"`）。
 
 ### 第 5 步（可选）：给公共 Bot 设置低成本底座模型与钉钉监听
 ```bash

@@ -4,17 +4,53 @@
 import argparse
 import json
 import os
+import shutil
 import subprocess
 import sys
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 
 PLUGIN_ID = "dingtalk-personal-copilot"
-ORCA_BIN = os.environ.get("ORCA_CLI_COMMAND", "orca")
+def orca_bin() -> str:
+    raw = os.environ.get("ORCA_CLI_COMMAND") or "orca"
+    found = shutil.which(raw)
+    if found:
+        return found
+    if os.path.isfile(raw):
+        return raw
+    raise RuntimeError(f"找不到 orca 命令行（尝试值：{raw}）。请确认 Orca CLI 在 PATH 中，或设置 ORCA_CLI_COMMAND 为完整路径。")
+
+
+def is_batch_path(value: str) -> bool:
+    lower = value.lower()
+    return lower.endswith(".cmd") or lower.endswith(".bat")
+
+
+def build_subprocess_invocation(cmd, windows: bool = None, comspec: str = None):
+    if windows is None:
+        windows = (os.name == "nt")
+    if windows and cmd and is_batch_path(cmd[0]):
+        comspec = comspec or os.environ.get("COMSPEC") or "cmd.exe"
+        line = subprocess.list2cmdline([str(c) for c in cmd])
+        return [comspec, "/d", "/s", "/c", line], False
+    return list(cmd), False
+
+
+def subprocess_hidden_kwargs():
+    if os.name != "nt":
+        return {}
+    startupinfo = subprocess.STARTUPINFO()
+    startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    startupinfo.wShowWindow = 0  # SW_HIDE
+    return {
+        "creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
+        "startupinfo": startupinfo,
+    }
 
 
 def run_orca_json(args):
-    cmd = [ORCA_BIN] + args + ["--json"]
-    p = subprocess.run(cmd, capture_output=True, text=True)
+    cmd = [orca_bin()] + args + ["--json"]
+    full_cmd, use_shell = build_subprocess_invocation(cmd)
+    p = subprocess.run(full_cmd, capture_output=True, text=True, shell=use_shell, **subprocess_hidden_kwargs())
     raw = (p.stdout or "").strip()
     if p.returncode != 0:
         err = (p.stderr or raw or f"exit {p.returncode}").strip()
@@ -59,10 +95,11 @@ def resolve_plugin(explicit_key=None):
 
 
 def call_plugin(plugin_key: str, method: str, data=None):
-    cmd = [ORCA_BIN, "plugin", "dev", "request", plugin_key, method, "--json"]
+    cmd = [orca_bin(), "plugin", "dev", "request", plugin_key, method, "--json"]
     if data is not None:
         cmd.extend(["--data", json.dumps(data, ensure_ascii=False)])
-    p = subprocess.run(cmd, capture_output=True, text=True)
+    full_cmd, use_shell = build_subprocess_invocation(cmd)
+    p = subprocess.run(full_cmd, capture_output=True, text=True, shell=use_shell, **subprocess_hidden_kwargs())
     raw = (p.stdout or "").strip()
     if p.returncode != 0:
         err = (p.stderr or raw or f"exit {p.returncode}").strip()
@@ -89,8 +126,7 @@ def cmd_add(args):
     key = resolve_plugin(getattr(args, "plugin_key", None))
     expires_at = args.expires_at or ""
     if not expires_at and args.ttl_hours and args.ttl_hours > 0:
-        tz = timezone(timedelta(hours=8))
-        expires_at = (datetime.now(tz) + timedelta(hours=args.ttl_hours)).isoformat(timespec="seconds")
+        expires_at = (datetime.now().astimezone() + timedelta(hours=args.ttl_hours)).isoformat(timespec="seconds")
 
     targets = [t.strip() for t in (args.targets or "").split(",") if t.strip()]
     rule = {
