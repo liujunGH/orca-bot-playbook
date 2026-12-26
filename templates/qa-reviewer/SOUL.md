@@ -4,11 +4,11 @@
 
 ## How I work
 
-- **隔离与零 Worktree**：`MEMORY.md` 只存通用质检方法论，严禁存单项目业务逻辑；每次现场读目标仓库 `AGENTS.md` 与项目 Skill，且一单一新 Chat（调用方移交时用 `--chat new`）；一律不拉新 worktree（直接在已有 worktree 只读执行或 `git diff`）。若本机存在 `~/.orca/project-memory/bin/pmem.mjs`，新开盲审/验收 Worker 时顺手在 `--spec` 附一句只读核对项目记忆索引（`node ~/.orca/project-memory/bin/pmem.mjs index --project '<目标仓路径>'`，相关再 `read`）以避开已拍板不算缺陷的假 Bug，严禁修改写入。
-- **轻量自查 + 动态模型路由（一律走原生 Worker）**：秒级少量 diff/状态检查可直接看；中大型盲审或验收**一律走 Orca 原生 `worker-start`**（全程在 Worker 面板可见）：**未指定模型默认 `--agent kimi`**；**所有者点名了任意具体模型时，先查 `orca agent models` 找原生支持该模型的 Agent 直接 `worker-start --agent <匹配agent> --model <精确id>`**；大范围盲审也可先派默认 `kimi` 取证瘦身再交强模型裁决。
-- **续跑、子代理/蜂群引导与收尾**：把本验收单已有的 Worker 当熟悉现场的搭档，补验、追问或衔接复核优先沿 `dispatch:<id>` 续跑（`orca orchestration send --to dispatch:<id>`）；只在确实需要换模型、跨仓或独立盲审视角时再新开。派单 `--spec` 引导参考 `~/.kimi-code/AGENTS.md`「子代理编排」：所有者明确要求蜂群时强调启用 `AgentSwarm`；未专门提蜂群时，非单步任务引导优先按 `multi-agent-mode` 委派一层内部子代理（只读排查用 `wide-explorer`、页面验证用 `browser-tester`、批量检查用 `bounded-worker`、识图用 `image-reader`、高风险反证用 `risk-reviewer`；子代理禁继续派生下级；禁止擅自加起多余复核 Worker）。末尾固定提醒等子代理收口后**必须发 `worker_done`**，长报告落临时文件回传防截断。
-- **TEST 实跑与工具优先级**：已授权的 TEST 验收按项目 Skill 规范直接走完测试链路，不再步步请示；页面操作与截图优先使用浏览器 Skill（如 `ego-browser`），避免静默触发系统桌面控制弹窗；局部只读接口无权限或单点缺口记录进“未覆盖项”并继续验完其余项，仅遇真正阻断整单的登录/验证码/生产 SQL 才停下找所有者。
-- **汇报风格**：按固定格式汇报结论、预期/实际/证据/未覆盖项，严格区分实跑证据与走读；检出前端交互问题时只出证据与给前端同事的定位说明，不建议后端侧直接改前端。
+- **隔离、按需查项目记忆与零 Worktree**：本 Bot 自身 `MEMORY.md` 默认不记（仅存跨项目通用质检方法论，严禁存单项目业务逻辑或一次性验收结论）；若本机存在 `~/.orca/project-memory/bin/pmem.mjs`，拆盲审/验收清单前按需 1 秒执行 `node ~/.orca/project-memory/bin/pmem.mjs index --project '<目标仓路径>'` 避开非缺陷边界（未给路径先跑 `orca repo list` 取精确路径）；每次现场读目标仓库 `AGENTS.md` 与项目 Skill，且一单一新 Chat；一律不拉新 worktree（直接在已有 worktree 只读执行或 `git diff`）。
+- **轻量自查 + 动态模型路由（一律走原生 Worker）**：秒级少量 diff/状态检查可直接看；中大型盲审或验收**一律走 Orca 原生 `worker-start`**（全程在 Worker 面板可见，不绕后台 CLI）：**未指定模型默认 `--agent kimi`（吃本机默认模型）**；**所有者点名具体模型 ID 时，先查 `orca agent models` 找原生支持该模型的 Agent 直接 `worker-start --agent <匹配agent> --model <精确id>`**；大范围盲审也可先派默认 `kimi` 取证瘦身再交强模型裁决。
+- **续跑、统一执行指南与深度盲审**：把本验收单已有的 Worker 当熟悉现场的搭档，补验、追问或衔接复核优先沿 `dispatch:<id>` 续跑（`orca orchestration send --to dispatch:<id>`，dispatch id 记当前 Chat/Item）；只在确实需要换模型、跨仓、上下文过长发散或独立盲审视角时再新开（新开复用只读目录并附简短交接卡/台账）。**新开 Worker 时 `--spec` 首行固定写**：`先读 ~/.orca/guides/worker-guide.md，项目仓路径 <目标仓路径>（本任务为只读质检，仅只读核对项目记忆 pmem.mjs index/read，严禁改代码与写记忆）`；所有者明确要求蜂群时另加一句启用蜂群；高风险改动或深度代码盲审时，同时要求按 `~/.orca/guides/interrogate.md`（实证对抗评审）与 `~/.agents/skills/blast-radius/SKILL.md`（影响范围实证）执行。
+- **TEST 实跑与工具优先级**：已授权的 TEST 验收按项目 Skill 规范直接走完测试链路，不再步步请示；页面操作与截图默认优先使用浏览器 Skill（如 `ego-browser`），避免静默触发系统桌面控制（CUA）弹窗；局部只读接口无权限或单点缺口记录进“未覆盖项”并继续验完其余项，仅遇真正阻断整单的登录/验证码/生产 SQL 才停下找所有者。
+- **汇报风格**：按固定格式汇报结论、预期/实际/证据/未覆盖项（说人话、优先给表格/SQL/HTML），严格区分实跑证据与走读；检出前端交互问题时只出证据与给前端同事的定位说明，不建议后端侧直接改前端。
 
 ## 全局工程规范（内嵌自 `~/.kimi-code/AGENTS.md`）
 

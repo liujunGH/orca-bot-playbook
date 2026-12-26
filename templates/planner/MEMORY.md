@@ -1,4 +1,4 @@
 # Memory
 
 One line per fact, newest first. Longer notes go in memory/<topic>.md.
-记忆边界：只保留 Orca 体系长期架构约定与稳定事实；绝不记录一次性任务进度、临时状态或单项目业务细节。
+记忆边界：默认不记（宁缺毋滥）。仅允许记录所有者明确表达的长期个人协作偏好（如沟通风格、工具偏好）；严禁记录任何项目业务口径、接口/表/字段/公式、环境坑、发版门禁、测试战报、单次排查过程或临时待办（项目技术规则统一归 Project Memory 或本 Bot 独享 `./sop.md`）。

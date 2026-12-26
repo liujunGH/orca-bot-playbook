@@ -1,4 +1,4 @@
 # Memory
 
 One line per fact, newest first. Longer notes go in memory/<topic>.md.
-记忆边界：只保留通用分诊规则与长期路由约定；个人身份信息只放本机 `routing.yaml` 且注意保密，绝不写入可分享的记忆或文档。
+记忆边界：默认不记（宁缺毋滥）。仅允许记录所有者明确表达的长期个人协作偏好（如沟通风格、工具偏好）；严禁记录任何项目业务口径、接口/表/字段/公式、环境坑、发版门禁、测试战报、单次排查过程或临时待办（项目技术规则统一归 Project Memory 或本 Bot 独享 `./sop.md`）。

@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
-# 将分享包模板应用到已在 Orca UI 创建好的 Bot，并可安装 Kimi 子代理与自写 Skills。
-# 绝不创建/删除 Bot，绝不覆盖已有 MEMORY.md、locks.md、routing.yaml，绝不修改 Orca 管理的 AGENTS.md/bot.json。
+# 将分享包模板应用到已在 Orca UI 创建好的 Bot，并可安装 Kimi 子代理、共享指南与自写 Skills。
+# 绝不创建/删除 Bot，绝不覆盖已有 MEMORY.md、sop.md、locks.md、routing.yaml，绝不修改 Orca 管理的 AGENTS.md/bot.json。
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BOTS_DIR="${ORCA_BOTS_DIR:-$HOME/.orca/bots}"
 KIMI_DIR="${KIMI_DIR:-$HOME/.kimi-code}"
 SKILLS_DIR="${AGENTS_SKILLS_DIR:-$HOME/.agents/skills}"
+GUIDES_DIR="${GUIDES_DIR:-$HOME/.orca/guides}"
 
 ROLE=""
 BOT_NAME=""
@@ -15,27 +16,29 @@ BACKEND_REPO=""
 FRONTEND_REPO=""
 INSTALL_KIMI=0
 INSTALL_SKILLS=0
+INSTALL_GUIDES=0
 
 usage() {
   cat <<'EOF'
 Usage:
   scripts/apply-templates.sh --role <角色模板> --bot-name '<Bot名称>' [选项]
-  scripts/apply-templates.sh --install-kimi [--install-skills]
+  scripts/apply-templates.sh --install-kimi --install-skills --install-guides
 
 角色模板 (--role):
   project-delivery | qa-reviewer | release-manager | planner | daily-assistant | optional-triage
 
 选项:
-  --project-name <名称>    替换项目交付模板中的 {{PROJECT_NAME}}（默认取 --bot-name）
+  --project-name <名称>    替换模板中的 {{PROJECT_NAME}}（默认取 --bot-name）
   --backend-repo <路径>    替换 {{BACKEND_REPO}}（project-delivery 建议必填）
   --frontend-repo <路径>   替换 {{FRONTEND_REPO}}（不传则写“无（纯后端项目）”）
   --install-kimi           安装 kimi/agents/*.md 到 ~/.kimi-code/agents/，并在无全局 AGENTS.md 时复制之（已有则跳过并提示手动合并）
-  --install-skills         安装 multi-agent-mode 与 dingtalk-watch 到 ~/.agents/skills/（同名目录先备份再覆盖）
+  --install-skills         安装 skills/ 下全部 Skill 到 ~/.agents/skills/（同名目录先备份/解除软链再复制）
+  --install-guides         安装 guides/*.md 到 ~/.orca/guides/（同名文件先备份再覆盖）
 
 安全行为:
   - 按 ~/.orca/bots/*/bot.json 的 name 精确匹配目标 Bot 目录（可用环境变量 ORCA_BOTS_DIR 覆盖根目录用于测试）。
   - 覆写 SOUL.md 前自动备份为 SOUL.md.bak-YYYYMMDD-HHMMSS。
-  - 目标已有 MEMORY.md、locks.md 或 routing.yaml 时保持原样不动。
+  - 目标已有 MEMORY.md、sop.md、locks.md 或 routing.yaml 时保持原样不动。
 EOF
 }
 
@@ -48,6 +51,7 @@ while [[ $# -gt 0 ]]; do
     --frontend-repo) FRONTEND_REPO="${2:-}"; shift 2 ;;
     --install-kimi) INSTALL_KIMI=1; shift ;;
     --install-skills) INSTALL_SKILLS=1; shift ;;
+    --install-guides) INSTALL_GUIDES=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Unknown arg: $1" >&2; usage >&2; exit 2 ;;
   esac
@@ -75,24 +79,38 @@ fi
 
 if [[ "$INSTALL_SKILLS" -eq 1 ]]; then
   mkdir -p "$SKILLS_DIR"
-  for s in multi-agent-mode dingtalk-watch; do
+  for src in "$ROOT_DIR"/skills/*/; do
+    [[ -d "$src" ]] || continue
+    s="$(basename "$src")"
     dst="$SKILLS_DIR/$s"
     if [[ -e "$dst" || -L "$dst" ]]; then
-      # 若为软链接，仅解除链接本身，不动真实源目录
       if [[ -L "$dst" ]]; then
         unlink "$dst"
       else
         mv "$dst" "$dst.bak-$(date +%Y%m%d-%H%M%S)"
       fi
     fi
-    cp -R "$ROOT_DIR/skills/$s" "$dst"
+    cp -R "$src" "$dst"
     find "$dst" \( -name ".DS_Store" -o -name "__pycache__" \) -exec rm -rf {} + 2>/dev/null || true
     echo "[skills] installed: $dst"
   done
 fi
 
+if [[ "$INSTALL_GUIDES" -eq 1 ]]; then
+  mkdir -p "$GUIDES_DIR"
+  for f in "$ROOT_DIR"/guides/*.md; do
+    base="$(basename "$f")"
+    dst="$GUIDES_DIR/$base"
+    if [[ -f "$dst" ]]; then
+      cp "$dst" "$dst.bak-$(date +%Y%m%d-%H%M%S)"
+    fi
+    cp "$f" "$dst"
+    echo "[guides] installed: $dst"
+  done
+fi
+
 if [[ -z "$ROLE" ]]; then
-  if [[ "$INSTALL_KIMI" -eq 1 || "$INSTALL_SKILLS" -eq 1 ]]; then
+  if [[ "$INSTALL_KIMI" -eq 1 || "$INSTALL_SKILLS" -eq 1 || "$INSTALL_GUIDES" -eq 1 ]]; then
     exit 0
   fi
   usage >&2
@@ -151,7 +169,8 @@ PROJECT_NAME="${PROJECT_NAME:-$BOT_NAME}"
 BACKEND_REPO="${BACKEND_REPO:-<请填写后端仓库绝对路径>}"
 FRONTEND_REPO="${FRONTEND_REPO:-无（纯后端项目，忽略前端只读条目）}"
 
-python3 - "$TPL_DIR/SOUL.md" "$TARGET_DIR/SOUL.md" "$PROJECT_NAME" "$BACKEND_REPO" "$FRONTEND_REPO" <<'PY'
+render_tpl() {
+  python3 - "$1" "$2" "$PROJECT_NAME" "$BACKEND_REPO" "$FRONTEND_REPO" <<'PY'
 import sys
 from pathlib import Path
 
@@ -164,10 +183,13 @@ if "{{" in text:
     raise SystemExit(f"仍有未替换占位符，请检查模板: {src}")
 Path(dst).write_text(text, encoding="utf-8")
 PY
+}
+
+render_tpl "$TPL_DIR/SOUL.md" "$TARGET_DIR/SOUL.md"
 echo "[bot] 已写入 SOUL.md"
 
 if [[ -f "$TARGET_DIR/MEMORY.md" ]]; then
-  echo "[bot] 保留已有 MEMORY.md 未覆盖（请确认顶部含无日期「记忆边界」行，可参考 $TPL_DIR/MEMORY.md）。"
+  echo "[bot] 保留已有 MEMORY.md 未覆盖（建议核对顶部是否为新版「默认不记」边界，参考 $TPL_DIR/MEMORY.md）。"
 else
   cp "$TPL_DIR/MEMORY.md" "$TARGET_DIR/MEMORY.md"
   echo "[bot] 已写入初始 MEMORY.md"
@@ -183,6 +205,12 @@ if [[ "$ROLE" == "planner" ]]; then
 fi
 
 if [[ "$ROLE" == "project-delivery" ]]; then
+  if [[ -f "$TARGET_DIR/sop.md" ]]; then
+    echo "[bot] 已存在独享 sop.md，保持原样未覆盖。"
+  else
+    render_tpl "$TPL_DIR/sop.example.md" "$TARGET_DIR/sop.md"
+    echo "[bot] 已写入独享 sop.md 骨架（请自行补充项目分支映射/授权群规则，勿外发真实群 ID）"
+  fi
   if [[ -f "$TARGET_DIR/locks.md" ]]; then
     echo "[bot] 已存在 locks.md，保持原样未覆盖。"
   elif [[ -f "$TPL_DIR/locks.example.md" ]]; then
