@@ -321,6 +321,8 @@ def cmd_add(args):
         "replyPrompt": args.reply_prompt or "",
         "targetChatId": args.target_chat or "",
         "expiresAt": expires_at,
+        "priority": args.priority,
+        "exclusive": args.exclusive,
     }
     labels = {}
     for item in args.label or []:
@@ -359,6 +361,10 @@ def cmd_patch(args):
         rule_payload["targets"] = [t.strip() for t in args.targets.split(",") if t.strip()]
     if args.ttl_hours is not None and args.ttl_hours > 0:
         rule_payload["expiresAt"] = (datetime.now().astimezone() + timedelta(hours=args.ttl_hours)).isoformat(timespec="seconds")
+    if args.priority is not None:
+        rule_payload["priority"] = args.priority
+    if args.exclusive is not None:
+        rule_payload["exclusive"] = args.exclusive
     payload = {"rule": rule_payload, "autoStart": not args.no_autostart}
     out = call_plugin("bridge.upsertRule", payload)
     print(json.dumps(out, ensure_ascii=False, indent=2))
@@ -396,6 +402,9 @@ def main():
     p_add.add_argument("--expires-at", default="", help="Explicit ISO-8601 expiry timestamp (overrides --ttl-hours)")
     p_add.add_argument("--label", action="append", help="Optional display label key=value (repeatable)")
     p_add.add_argument("--disabled", action="store_true", help="Create rule disabled")
+    p_add.add_argument("--priority", type=int, default=0, help="Rule priority for exclusive winner selection (default: 0)")
+    p_add.add_argument("--exclusive", dest="exclusive", action="store_true", default=False, help="Exclusive mode: highest-priority exclusive match wins and skips other matched rules (default: false)")
+    p_add.add_argument("--no-exclusive", dest="exclusive", action="store_false", help="Explicitly disable exclusive mode")
     p_add.add_argument("--no-autostart", action="store_true", help="Do not auto-start listener if stopped")
     p_add.set_defaults(func=cmd_add)
 
@@ -406,6 +415,9 @@ def main():
     p_patch.add_argument("--append-targets", default="", help="Comma-separated targets to append to existing targets (deduped, never wipes existing)")
     p_patch.add_argument("--targets", default=None, help="Full replacement targets (explicit overwrite only)")
     p_patch.add_argument("--ttl-hours", type=float, default=None, help="Optional new TTL in hours from now")
+    p_patch.add_argument("--priority", type=int, default=None, help="Optional new priority (keeps existing when omitted)")
+    p_patch.add_argument("--exclusive", dest="exclusive", action="store_true", default=None, help="Turn exclusive mode on (keeps existing when omitted)")
+    p_patch.add_argument("--no-exclusive", dest="exclusive", action="store_false", help="Turn exclusive mode off (keeps existing when omitted)")
     p_patch.add_argument("--no-autostart", action="store_true", help="Do not auto-start listener if stopped")
     p_patch.set_defaults(func=cmd_patch)
 

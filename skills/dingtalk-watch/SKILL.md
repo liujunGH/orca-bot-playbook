@@ -93,8 +93,8 @@ python3 ~/.agents/skills/dingtalk-watch/scripts/watch.py replay '<messageId>'
 
 ### 7. 局部安全更新已有规则（`patch`，按需局部改通用字段）
 > `add` 是**全量字段 upsert**（未传的 `--targets`、`--pattern` 等会按默认值覆盖原值！）。只想给已有规则改触发正则、追加监听目标或续 TTL 时，用 `patch`——先 `list` 读原规则，只改你显式传入的字段，原 `kind`/`targets`/`targetChatId`/`excludePatterns`/`allowedSenders`/`priority`/`exclusive` 全部保留。注意三点边界：
-> ① `patch` **不支持改 `allowedSenders` / `priority` / `exclusive`**（`add` 也不支持 `--priority`/`--exclusive` 参数，新建规则默认 `priority=0`、`exclusive=false`）；
-> ② 插件**每条消息只投递给唯一胜出规则**（命中含 `exclusive: true` 的规则时按 `priority` 取最高者并跳过其余，否则按规则列表顺序取首条）。扩 `prefix`/`targets` 时不要吞并其他轨道的监听范围（否则会把对方消息抢走过来），也不要在已有高优先级 `exclusive` 规则的重叠范围上盲目 `add` 新规则（会因 `priority=0` 被抢占跳过）；
+> ① `add` 与 `patch` 均支持 `--priority <整数>`（优先级）与 `--exclusive` / `--no-exclusive`（独占开关；`add` 默认 `priority=0`、`exclusive=false`，`patch` 不传则保留原值）；仅 `allowedSenders`（限定发送人）仍需用 `add --senders` 或在面板设置（`patch` 不改 `allowedSenders`）；
+> ② 插件**每条消息只投递给唯一胜出规则**（命中含 `exclusive: true` 的规则时按 `priority` 取最高者并跳过其余，否则按规则列表顺序取首条）。扩 `prefix`/`targets` 时不要吞并其他轨道的监听范围（否则会把对方消息抢走过来）；若确需在同群建「特定人专项规则」，用 `add --senders ... --priority 20 --exclusive` 显式配好优先级（先 `list` 核对现有规则 `priority`，既防被通用规则抢占，也防误抢通用规则原有放行）；
 > ③ 分诊官处理「临时盯群里某人一句回复」时，优先改轨道档案 `./specs/<track>.md` 的语义放行口径（0 规则变更），`patch` 只用于确需扩底层规则覆盖面的场景：
 
 ```bash
@@ -103,4 +103,7 @@ python3 ~/.agents/skills/dingtalk-watch/scripts/watch.py patch   --id 'demo_grou
 
 # 只给已有规则追加一个监听目标，不清空原 targets
 python3 ~/.agents/skills/dingtalk-watch/scripts/watch.py patch   --id 'demo_group_watch'   --append-targets 'cid新群...'
+
+# 调整已有规则的胜出优先级与独占开关（也可加 --no-exclusive 关闭独占）
+python3 ~/.agents/skills/dingtalk-watch/scripts/watch.py patch   --id 'demo_group_watch'   --priority 20   --exclusive
 ```
