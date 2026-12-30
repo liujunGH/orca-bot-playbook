@@ -11,7 +11,12 @@
 
 ## 2. 口径微调 / 噪音下沉 / 换壳 / 退订
 
-- **口径微调 / 并轨诉求**（如新增忽略项、目标 Bot 想把「临时盯本群某人一句回复」并入本轨道、刚批量改了某批缺陷状态）：直接更新 `./specs/<track>.md` 并简短确认。若新增主题超出当前规则 `prefix`（触发正则）覆盖范围，用 `watch.py patch --id '<本轨道规则ID>' --pattern '<原正则|新增关键词分支>'`（只更新正则字段，原 `targets`、`targetChatId`、`excludePatterns` 等全部保留）**原地热更新同一条规则**即可，**绝不新建同群重叠规则**，保持单轨道单入口不分叉。
+- **口径微调 / 并轨诉求**（如新增忽略项、目标 Bot 想把「临时盯本群某人一句回复」并入本轨道、刚批量改了某批缺陷状态）：按下面三层**按需**选择（能上一层解决就不进下一层），处理完更新档案并简短确认：
+  - **前置铁律（防拆流与抢占）**：插件对每条消息只投递给一个胜出规则（命中含 `exclusive: true` 的规则时按 `priority` 取最高者胜出并跳过其余，否则按规则列表顺序取首条）。因此**本轨道所有规则的投递目标（`targetChatId`，如有 WOS 则含 `targetChat`）必须统一指向档案 `currentTriageChat`**，严禁挂到目标项目 Bot 的 Chat（否则同批消息被拆进两个 Chat、两边都看不全）；给某规则扩 `prefix`/`targets` 时也不得覆盖其他轨道的监听范围（会把对方消息抢走过来）。
+  - **① 首选：只改档案语义放行口径（0 底层规则变更）**：只要现有底层规则已经能收到目标消息（如规则 `prefix` 为 `.+` 全放行，或目标发送人/主题已在现有 `targets`/`allowedSenders`/`prefix` 覆盖内），**只在 `./specs/<track>.md` 放行/吞噪口径里补一条**（如「重点放行：<某人>在本群关于 <主题> 的回复」），按新口径做二分类即可，**不执行任何 `watch.py` 写操作**。绝大多数「临时盯某人一句回复 / 加关注主题」在这一层闭环。
+  - **② 次选：底层规则覆盖面不够时用 `watch.py patch` 局部改**：仅当现有规则 `prefix` 正则太窄漏掉目标消息（且目标发送人已被规则 `allowedSenders` 允许或不限发送人）、或确需追加本轨道新群 `targets`、续 TTL 时，用 `watch.py patch --id '<规则ID>' --pattern ...` / `--append-targets ...` / `--ttl-hours ...` 原地修改（自动保留 `targets`/`targetChatId`/`excludePatterns`/`allowedSenders`/`priority`/`exclusive` 等未传字段）。**严禁用 `watch.py add` 传部分参数更新已有规则**（`add` 为全量 upsert，会把未传字段冲成默认值）。注意 `patch` 不支持改 `allowedSenders`/`priority`/`exclusive`。
+  - **③ 慎建同群新底层规则（受胜出机制与 CLI 参数限制）**：确需为特定来源建独立底层规则前，先 `watch.py list` 检查同群是否已有 `exclusive: true` 规则——`watch.py add` **不支持 `--priority`/`--exclusive` 参数**（默认 `priority=0`、`exclusive=false`），与已有高优先级 `exclusive` 规则范围重叠时新规则会被抢占跳过、收不到消息。此场景优先回到 ① 改档案语义，或带原因报请所有者拍板（面板调优先级或明确拆成互斥范围）；所有者确认新建后执行 `watch.py add ... --bot '消息分诊官' --target-chat '<currentTriageChat>'`（`--target-chat` 必须是 `currentTriageChat`），**并立即把新规则 ID 追加进 `./specs/<track>.md` 元数据 `dingtalkRules` 数组**（否则 `rotate.py` 换壳与退订会漏掉它）。
+  - **WOS 底层规则确需调整（仅当本机已安装 WOS 监听插件与 `wos-watch` Skill 时；未安装忽略本条）**：同样优先走 ① 改档案口径；确需改 WOS 过滤参数时，`wos-watch.py` 无 `patch`，先 `wos-watch.py get --id '<规则ID>'` 读出完整现有配置，仅在完整参数基础上改目标项再 `add`（防漏传 `--quiet-start`/`--event`/`--assignee` 等被默认值重置），`--target-chat` 保持 `currentTriageChat`；新建规则 ID 同步回写档案 `wosRules`。
 - **固定模板纯噪音下沉插件 0-token 层（严进但有效）**：
   - **触发门槛**（满足任一才下沉）：① 同一固定模板的纯噪音在当前轨道累计出现 **≥2 次**且均确定 `NO_REPLY`（如机器播报、固定格式纯告知）；② 所有者明确点名屏蔽某类固定播报。单次偶发聊天或普通人工口语**绝不注册**。
   - **构造门槛**：从真实原文提取 **≥3 个固定结构片段**用 `[\s\S]{0,N}` 串联（多特征 AND，总长 ≥16 字），严禁只用人名或单一短关键词（如 `文档`/`权限`/单一版本号）；部署/构建类正则必须锁定 `成功`/`完成` 等正向结果词，严禁拦截含 `失败/异常/报错/回滚/超时` 的消息；乱码仅在「高密度不可读乱码块 + 无业务单号/缺陷号 + 未 `@所有者本人`」时才屏蔽。

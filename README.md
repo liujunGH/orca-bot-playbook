@@ -11,7 +11,7 @@
 1. **Worker 默认运行时切换为 Claude Code（支持运行中实时插话）**：未指定模型时 Worker 默认 `--agent claude`；模型走 `~/.orca/guides/project-bot-sop.md` §1 统一配置的低成本模型（原版用 Magpie 分组路由 `group/cheap[1m]`，若你本机未配同名 Magpie 分组，只需改 `project-bot-sop.md` §1 那一行换成 `orca agent models` 里你的便宜模型 ID 即全体系生效）。
 2. **新建 Bot 默认主控口径**：`orca bot create --offer` 默认显式传 `--agent claude`（避免继承发起者 Agent；`--offer` 原生支持 `--model`/`--effort`）。原版主控模型分档：交付类项目 Bot 与质检官配强推理档模型，日常助手类配低成本档模型（`--model` 按你本机模型目录自行配置）。
 3. **监听唯一入口防分叉与新角色 `消息分诊官`（`templates/message-triage/`）**：
-   - **私聊单聊、或与已有轨道无关的一次性短确认** → 可直连当前 Chat；**同一批任务/同一个群的消息统一收口到分诊轨道**，严禁一半直连一半分诊造成上下文和去重档案分叉；
+   - **私聊单聊、或与已有轨道无关的一次性短确认** → 可直连当前 Chat；**同一批任务/同一个群的消息统一收口到分诊轨道的同一个专有分诊 Chat**（所有相关规则 `targetChatId` 一致）——插件每条消息只投递给一个胜出规则，严禁一部分规则直连 Bot Chat、另一部分挂分诊官造成拆流（`targetChatId` 不唯一）；同群多规则若属于不同轨道，底层过滤范围必须互斥不重叠；
    - 高噪/广内容（联调大群、公共告警群、高频变更流）→ 统一向 `消息分诊官` 发 `--chat new` 注册**专有分诊 Chat**，按「1 个项目目标 Chat = 1 个专有分诊 Chat」隔离，每轨道一个 `./specs/<track>.md` 极薄档案；
    - 防膨胀换壳：内置 `rotate-triage/rotate.py`（按对话轮数 ≥200 或 ≥7 天触发换壳续接，支持 `--check-only` 预检实现 0-token 空跑跳过）；
    - 旧版中央路由式的 `optional-triage` 模板已废弃移除。
@@ -146,7 +146,7 @@ python3 scripts/apply_templates.py --role message-triage --bot-name "消息分�
 ### 第 4 步：配置项目 Bot 与消息分诊官（按需）
 1. **填项目独享 `./sop.md`**：在项目交付 Bot 目录里编辑首次生成的 `sop.md`（分支映射、授权群规则——**含真实群 ID 的 `sop.md` 切勿外发**）。
 2. **Worker 默认模型入口**：如果你本机没有 Magpie 的 `group/cheap[1m]` 分组，编辑 `~/.orca/guides/project-bot-sop.md` §1 第一行，把 `--model 'group/cheap[1m]'` 换成你本机的便宜模型 ID（或在 Orca 配好同名分组）。
-3. **向 `消息分诊官` 注册分诊轨道（在项目 Bot 会话里发一句话即可）**：例如让项目 Bot 用 `--chat new --type handoff` 向 `消息分诊官` 发注册单，写明「轨道名 `<track>`、目标 Bot 与当前 Chat ID、要挂载的群 CID 与放行/吞噪口径」；分诊官会自己建好 `./specs/<track>.md`、把规则挂到它新建的专有分诊 Chat，并回你分诊 Chat ID。以后项目 Bot 只接收 2~3 行摘要；**同一批任务追加「临时盯群里某人一句回复」等诉求也直接发消息给那个专有分诊 Chat**，由分诊官在原轨道档案追加口径并用 `watch.py patch` 局部扩展正则（不冲掉原 targets），绝不另挂同群直连规则拆流。
+3. **向 `消息分诊官` 注册分诊轨道（在项目 Bot 会话里发一句话即可）**：例如让项目 Bot 用 `--chat new --type handoff` 向 `消息分诊官` 发注册单，写明「轨道名 `<track>`、目标 Bot 与当前 Chat ID、要挂载的群 CID 与放行/吞噪口径」；分诊官会自己建好 `./specs/<track>.md`、把规则挂到它新建的专有分诊 Chat，并回你分诊 Chat ID。以后项目 Bot 只接收 2~3 行摘要；**同一批任务追加「临时盯群里某人一句回复」等诉求也直接发消息给那个专有分诊 Chat**，由分诊官优先在原轨道档案 `./specs/<track>.md` 放行口径里落实（0 规则改动）；确因底层正则太窄漏消息时才用 `watch.py patch` 局部扩展正则/目标（保留原 `targets`/`targetChatId`），绝不另挂 `targetChatId` 不同的直连规则拆流。
 4. **（可选）配置分诊官定期换壳自动化**：在 Orca 自动化里配一个工作日定时触发（如 `09:10`）绑定 `消息分诊官`，prompt 写「执行 `python3 skills/rotate-triage/rotate.py`，把达标轨道换壳，无需换壳则简短结束」；进阶可把 `python3 skills/rotate-triage/rotate.py --check-only` 挂为自动化 `precheck`（无轨道达标时退出码 1，0-token 不唤醒模型）。也可先在命令行用 `python3 <分诊官目录>/skills/rotate-triage/rotate.py --dry-run` 预览。
 
 ### 第 5 步（可选）：给常驻公共 Bot 配默认模型

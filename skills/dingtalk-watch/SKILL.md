@@ -12,7 +12,7 @@ description: 按需增、查、删本机 Orca 钉钉实时监听规则（基于 
 ## 分工约定
 
 - **直连仅限两类低噪场景（挂前先 `list` 查重防范围重叠）**：① 私聊 / 单聊回复（如同事私聊）；② 与当前批次任务及任何已有分诊轨道完全无关的一次性极短确认（短 `--ttl-hours`，事完立刻 `remove`）。直接调用本 Skill 挂 `exec` + `--target-chat <当前ChatID>` 直达当前 Bot Chat。
-- **群消息与同一批任务 → 统一走 `消息分诊官`（严禁分叉）**：项目群、联调大群、公共告警群等群消息，统一交 `消息分诊官` 降噪（新轨道向 `消息分诊官` 发 `--chat new --type handoff` 注册专有分诊 Chat；1 个项目目标 Chat = 1 个专有分诊 Chat），由分诊官挂规则到其专有 Chat 并只回 2~3 行真问题摘要。**同一批任务临时追加「盯群里某人一句回复」等诉求时，直接给该轨道已有的专有分诊 Chat 发消息微调口径并入原轨道，严禁在目标 Bot 另挂同群直连规则造成一半直连一半分诊的分叉**。
+- **群消息与同一批任务 → 统一走 `消息分诊官`（以 `targetChatId` 唯一收口防分叉）**：项目群、联调大群、公共告警群等群消息，统一交 `消息分诊官` 降噪（新轨道向 `消息分诊官` 发 `--chat new --type handoff` 注册专有分诊 Chat；1 个项目目标 Chat = 1 个专有分诊 Chat），由分诊官挂规则到其专有 Chat 并只回 2~3 行真问题摘要。**同一批任务临时追加「盯群里某人一句回复」等诉求时，直接给该轨道已有的专有分诊 Chat 发消息微调口径并入原轨道，严禁在目标 Bot 另挂同群直连规则造成「一部分直连 Bot Chat、一部分进分诊官」的路由分裂**（插件每条消息只投递给一个胜出规则，同群重叠规则指向不同 `targetChatId` 会把同一批消息拆进两个 Chat；同群规则若确需属于不同轨道，过滤范围必须互斥不重叠）。
 - **配额保护**：新增前先 `list` 一眼；任务结束第一时间 `remove`；不要再自建定时脚本轮询钉钉消息。
 
 ## 命令速查
@@ -91,8 +91,11 @@ python3 ~/.agents/skills/dingtalk-watch/scripts/watch.py replay '<messageId>'
 - 脚本已加 Windows 隐藏窗口参数（`CREATE_NO_WINDOW` + 隐藏 `STARTUPINFO`）与 `.cmd`/`.bat` 兼容，避免后台调用 `orca` 弹黑色 cmd 窗口；TTL 过期时间按本机时区计算。
 
 
-### 7. 局部安全更新已有规则（`patch`，合并并轨推荐用它）
-> 注意：`add` 是**全量字段 upsert**（未传的 `--targets`、`--pattern` 会按默认值覆盖原值！）。只想给已有规则改触发正则或追加监听目标时，用 `patch`——它先 `list` 读原规则，只改指定字段，原 `kind`/`targets`/`targetChatId`/`excludePatterns` 全部保留：
+### 7. 局部安全更新已有规则（`patch`，按需局部改通用字段）
+> `add` 是**全量字段 upsert**（未传的 `--targets`、`--pattern` 等会按默认值覆盖原值！）。只想给已有规则改触发正则、追加监听目标或续 TTL 时，用 `patch`——先 `list` 读原规则，只改你显式传入的字段，原 `kind`/`targets`/`targetChatId`/`excludePatterns`/`allowedSenders`/`priority`/`exclusive` 全部保留。注意三点边界：
+> ① `patch` **不支持改 `allowedSenders` / `priority` / `exclusive`**（`add` 也不支持 `--priority`/`--exclusive` 参数，新建规则默认 `priority=0`、`exclusive=false`）；
+> ② 插件**每条消息只投递给唯一胜出规则**（命中含 `exclusive: true` 的规则时按 `priority` 取最高者并跳过其余，否则按规则列表顺序取首条）。扩 `prefix`/`targets` 时不要吞并其他轨道的监听范围（否则会把对方消息抢走过来），也不要在已有高优先级 `exclusive` 规则的重叠范围上盲目 `add` 新规则（会因 `priority=0` 被抢占跳过）；
+> ③ 分诊官处理「临时盯群里某人一句回复」时，优先改轨道档案 `./specs/<track>.md` 的语义放行口径（0 规则变更），`patch` 只用于确需扩底层规则覆盖面的场景：
 
 ```bash
 # 合并新主题正则（建议用括号分组并原正则保留，如 '(原正则)|(新主题1|新主题2)'）
