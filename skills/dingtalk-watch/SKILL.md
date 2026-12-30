@@ -1,18 +1,19 @@
 ---
 name: dingtalk-watch
-description: 按需增、查、删本机 Orca 钉钉实时监听规则（基于 Fork 版 local.dingtalk-personal-copilot 插件）。当任意 Bot 需要实时等待某个钉钉群或联系人的回复并直达唤醒当前 Chat，或由群消息分诊官管理公共群/告警群监听时使用；主动发钉钉消息仍走 dingtalk-chat (`dws chat +messages-send`)。
+description: 按需增、查、删本机 Orca 钉钉实时监听规则（基于 Fork 版 local.dingtalk-copilot-direct 插件）。当任意 Bot 需要实时等待某个钉钉群或联系人的回复并直达唤醒当前 Chat，或由群消息分诊官管理公共群/告警群监听时使用；主动发钉钉消息仍走 dingtalk-chat (`dws chat +messages-send`)。
 ---
 
 # DingTalk Watch（按需实时监听）
 
-通过 `local.dingtalk-personal-copilot` 插件的原子热更新接口管理钉钉实时监听规则：**0-token 前置过滤 + 按范围增量热生效（零重启、不打断其他监听）+ `exec` 直达指定 Chat（0 废 Chat、发完即收）+ 到期自动停用回收**。
+通过 `local.dingtalk-copilot-direct` 插件的原子热更新接口管理钉钉实时监听规则：**0-token 前置过滤 + 按范围增量热生效（零重启、不打断其他监听）+ `exec` 直达指定 Chat（0 废 Chat、发完即收）+ 到期自动停用回收**。
 
 > 收发边界：本 Skill 只负责**实时收消息/唤醒**（默认 `mode=exec`，绝不自动往钉钉回消息）；需要**主动发消息/转达口信**时一律走 `dingtalk-chat`（`dws chat +messages-send`）。
 
 ## 分工约定
 
-- **定向盯梢与专属群监听**：各 Bot（`my-project-bot`/`日常助手`）直接调用本 Skill 挂一条 `exec` + `--target-chat <当前ChatID>` 的实时监听（默认 48 小时自动过期，事完立刻 `remove`），命中直接唤醒当前 Chat，不建中转废 Chat。
-- **配额保护**：全局共享最多 20 条规则 / 20 个监听范围。新增前先 `list` 一眼；任务结束第一时间 `remove`；不要再自建定时脚本轮询钉钉消息。
+- **直连仅限两类低噪场景（挂前先 `list` 查重防范围重叠）**：① 私聊 / 单聊回复（如同事私聊）；② 与当前批次任务及任何已有分诊轨道完全无关的一次性极短确认（短 `--ttl-hours`，事完立刻 `remove`）。直接调用本 Skill 挂 `exec` + `--target-chat <当前ChatID>` 直达当前 Bot Chat。
+- **群消息与同一批任务 → 统一走 `消息分诊官`（严禁分叉）**：项目群、联调大群、公共告警群等群消息，统一交 `消息分诊官` 降噪（新轨道向 `消息分诊官` 发 `--chat new --type handoff` 注册专有分诊 Chat；1 个项目目标 Chat = 1 个专有分诊 Chat），由分诊官挂规则到其专有 Chat 并只回 2~3 行真问题摘要。**同一批任务临时追加「盯群里某人一句回复」等诉求时，直接给该轨道已有的专有分诊 Chat 发消息微调口径并入原轨道，严禁在目标 Bot 另挂同群直连规则造成一半直连一半分诊的分叉**。
+- **配额保护**：新增前先 `list` 一眼；任务结束第一时间 `remove`；不要再自建定时脚本轮询钉钉消息。
 
 ## 命令速查
 
@@ -23,28 +24,26 @@ description: 按需增、查、删本机 Orca 钉钉实时监听规则（基于 
 python3 ~/.agents/skills/dingtalk-watch/scripts/watch.py list
 ```
 
-> 插件定位与加载方式：`watch.py` 会通过 `orca plugin list` 自动识别插件 key（默认优先选 dev 实例），也可用 `--plugin-key` 或环境变量 `DINGTALK_COPILOT_PLUGIN_KEY` 指定。由于脚本底层走 `orca plugin dev request`，要求插件以 `orca plugin dev load` 开发目录方式加载（插件官方推荐方式）；若是 `plugin install` 正式安装的实例，脚本会给出提示，此时可直接在插件面板管理规则。
-
 ### 2. 新增 / 更新定向直达监听（热生效，不重启插件）
 ```bash
 # 例 1：盯指定群里指定人关于某主题的回复，直达唤醒当前 Chat（默认 48h 过期）
 python3 ~/.agents/skills/dingtalk-watch/scripts/watch.py add \
   --id 'demo_group_watch' \
-  --name '导出联调盯梢-联调群' \
+  --name '联调群盯梢-示例' \
   --kind group \
   --targets 'cid...' \
   --senders 'openId1,openId2' \
   --match-mode regex \
-  --pattern 'YTD|出货|部署' \
+  --pattern '需求|部署|进度' \
   --bot 'my-project-bot' \
   --target-chat '<当前ChatID>' \
   --ttl-hours 48 \
-  --label 'cid...=APS联调沟通群'
+  --label 'cid...=示例联调群'
 
 # 例 2：盯指定联系人的单聊任意回复，直达当前 Chat
 python3 ~/.agents/skills/dingtalk-watch/scripts/watch.py add \
   --id 'demo_dm_watch' \
-  --name '导出联调盯梢-单聊' \
+  --name '单聊盯梢-示例' \
   --kind direct \
   --targets 'openId...' \
   --match-mode regex \
@@ -52,7 +51,7 @@ python3 ~/.agents/skills/dingtalk-watch/scripts/watch.py add \
   --bot 'my-project-bot' \
   --target-chat '<当前ChatID>' \
   --ttl-hours 48 \
-  --label 'openId...=对方姓名'
+  --label 'openId...=对方昵称'
 ```
 
 - 长期规则可设 `--ttl-hours 0`（不过期），并按需选 `--session-mode continuous` 或 `--target-chat`。
@@ -61,4 +60,44 @@ python3 ~/.agents/skills/dingtalk-watch/scripts/watch.py add \
 ### 3. 事完即删（热回收监听范围）
 ```bash
 python3 ~/.agents/skills/dingtalk-watch/scripts/watch.py remove --id 'demo_group_watch'
+```
+
+### 4. 查看最近被本地拦截的消息
+```bash
+python3 ~/.agents/skills/dingtalk-watch/scripts/watch.py filtered
+```
+
+返回最近最多 50 条被内置默认屏蔽（`blockDeployBroadcast`：部署播报、合并部署成功变体、固定机器人纯成功通知、安全乱码）或规则 `excludePatterns` 拦截的本地记录，含 `reasonCode`（`deploy-broadcast` / `garbled-text` / `exclude-pattern`）、`canReplay` / `replayedAt` 状态；清空可在面板规则页「已本地拦截」区域操作。
+
+### 5. 补投被误拦的消息
+
+默认内置过滤为严格多特征 AND 匹配（宁漏勿杀），不会拦截正常讨论，且含故障词的部署卡片、带缺陷号或未 `@` 你本人 的局部乱码真问题都会放行；若仍误拦，用 `watch.py filtered` 查拦截记录，再执行 `watch.py replay <messageId>`（或 `--all` 补投全部未补投记录）将完整原文补投到对应规则当前目标会话。
+```bash
+python3 ~/.agents/skills/dingtalk-watch/scripts/watch.py replay '<messageId>'
+```
+
+### 6. Agent 自助补注册排除项（发现新固定模板噪音时）
+
+- 当 Agent 在实际使用中发现某种固定模板机器播报/重复通知频繁命中规则且确认是无用噪音时，可自助注册排除项。
+- 严禁用 1~2 个短关键词或纯人名拦截；必须从真实噪音原文挑 3~5 个固定结构特征（卡片头 + 固定标题结构 + 2~3 个固定字段名）组合成多特征正则（全部 AND 同时满足），例如：
+  `消息\s*id[\s\S]{0,80}【[^】]+】\s*TEST 部署完成[\s\S]{0,200}\*\*项目\*\*[\s\S]{0,200}完成时间`
+- 正则至少 16 个字符且至少包含两段具体字面特征或 `[\s\S]`/`.*`/`.+` 等串联分隔符（插件基础校验 ≥12 字）；`watch.py exclude add` 默认会拒绝单一短词、纯人名或明显过宽正则并提示构造示例，确需人工覆盖可显式加 `--force`；拿不准是否误伤时宁不拦。
+- 用 `watch.py exclude add <ruleId> '<pattern>'`（也支持 `--id <ruleId> --pattern '<pattern>'`）注册、`watch.py exclude remove <ruleId> '<pattern>'` 撤销；只改该规则 `excludePatterns`，不动其他字段。
+
+
+## 跨平台与插件定位补充（Playbook 通用版）
+- `watch.py` 会自动通过 `orca plugin list` 查找 `dingtalk-copilot-direct` 插件 key（优先选 dev 实例），也可用 `--plugin-key <key>`（放子命令前后均可）或环境变量 `DINGTALK_COPILOT_PLUGIN_KEY` 指定。
+- 底层走 `orca plugin dev request`，因此命令行管理要求插件以 `orca plugin dev load` 开发目录方式加载；若是正式 `plugin install` 实例，脚本会提示改用面板管理或改用 dev load，不会抛底层报错。
+- 脚本已加 Windows 隐藏窗口参数（`CREATE_NO_WINDOW` + 隐藏 `STARTUPINFO`）与 `.cmd`/`.bat` 兼容，避免后台调用 `orca` 弹黑色 cmd 窗口；TTL 过期时间按本机时区计算。
+
+
+### 7. 局部安全更新已有规则（`patch`，合并并轨推荐用它）
+> 注意：`add` 是**全量字段 upsert**（未传的 `--targets`、`--pattern` 会按默认值覆盖原值！）。只想给已有规则改触发正则或追加监听目标时，用 `patch`——它先 `list` 读原规则，只改指定字段，原 `kind`/`targets`/`targetChatId`/`excludePatterns` 全部保留：
+
+```bash
+# 合并新主题正则（建议用括号分组并原正则保留，如 '(原正则)|(新主题1|新主题2)'）
+python3 ~/.agents/skills/dingtalk-watch/scripts/watch.py patch   --id 'demo_group_watch'   --pattern '(原主题正则)|(新主题关键词)'
+
+# 只给已有规则追加一个监听目标，不清空原 targets
+python3 ~/.agents/skills/dingtalk-watch/scripts/watch.py patch   --id 'demo_group_watch'   --append-targets 'cid新群...'
 ```

@@ -21,6 +21,7 @@
 
 ## 3. 内部子代理与并发规则
 
+- **本机 skill 加载**：`multi-agent-mode`、`db-query` 等本机 skill 读 `~/.agents/skills/<name>/SKILL.md`（有原生 Skill 工具时用 Skill 工具或直接读文件均可）；`orca skills get` 只取 Orca 内置指南 topics（orca-cli、orchestration 等），不是本机 skill 的加载入口。
 - **明确授权用好一层子代理**：除明显单步微调外，凡涉及多文件检索、多点修复或多维验证的任务，默认按 `multi-agent-mode` 优先拉一层内部子代理并发（**不要因自己能做就单线程包办**）：
   - 宽检索用 `wide-explorer`；独立页面验证用 `browser-tester`（页面操作与截图默认优先 `ego-browser`，切其他桌面/GUI 脚本前先说明征得同意）；
   - 重型构建/模块测试/批量检查用 `bounded-worker`；边界清晰的跨模块实现用 `complex-worker`；高风险反证用 `risk-reviewer`；识图用 `image-reader`（仅 Kimi 运行时可用，其他运行时按各自读图能力处理）。
@@ -33,9 +34,10 @@
 - **写台账（交接发棒）**：日常小活不建台账；仅当协调 Bot 在 `--spec` 中显式定性为多轮大重构/全模块审计并要求落盘台账时，将进度与决策写入 `/tmp/<task>/context.md`（只追加不覆盖历史），记录：目标、精确表/字段/文件行号、已确认与已排除线索、关键决策及证据路径、未完成明细与下轮第一步动作。新会话接手同一台账时，首条追加 `start` 标记后再续写。
 - **读台账（无损接棒）**：接手前任 Worker 台账时，直接把台账当作可信断点继续推进，**不要重扫全仓、不要重跑已记录的复现**；台账记录可作既有排查证据复用，但代码改动落地后仍需按 §2 做真实路径终验。
 
-## 5. 项目共享长期记忆（`pmem.mjs`）
+## 5. 项目共享长期记忆（`pmem.mjs`）与记忆系统边界
 
 当 `--spec` 指定了项目仓路径 `<repo>` 时执行（与 Bot 自身 `MEMORY.md` 隔离）：
+- **记忆系统边界（硬红线）**：Orca Worker 仅维护 Orca 侧项目记忆（`~/.orca/project-memory/` via `pmem.mjs`）；**严禁读写、整理或代改 Codex / Kimi / Claude 等 Agent 工具自带的记忆系统或目录（如 `~/.codex/memories`、`~/.claude/projects/*/memory`）**，除非所有者当次明确点名要求。
 - **开工查索引**：先运行 `node ~/.orca/project-memory/bin/pmem.mjs index --project '<repo>'`，命中相关主题再 `read --project '<repo>' --slug <slug>`（与最新代码冲突时以代码为准）。
 - **收尾按门槛写入（只读排查/质检类任务免写入）**：发 `worker_done` 前自查一次——仅当本轮产生后续 Worker 不知道就会写错代码、踩环境坑或报假 Bug 的长期规则、权威坐标，或带 `--expires <ISO>` 的短期发版技术门禁时，才调用 `pmem.mjs save`：
   - 一条只讲 1 个稳定主题、尽量 ≤500 字、已有同主题优先更新不新开；

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Cross-platform template installer for the Orca Bot Playbook (Windows / macOS / Linux).
 
-Never creates or deletes Bots, never overwrites existing MEMORY.md, sop.md, locks.md or routing.yaml,
+Never creates or deletes Bots, never overwrites existing MEMORY.md, sop.md or locks.md, and never touches specs/*.md,
 and never touches Orca-managed AGENTS.md, CLAUDE.md or bot.json.
 """
 
@@ -20,7 +20,7 @@ ROLES = [
     "release-manager",
     "planner",
     "daily-assistant",
-    "optional-triage",
+    "message-triage",
 ]
 
 
@@ -156,13 +156,28 @@ def apply_role(role: str, bot_name: str, bots_dir: Path, project_name: str | Non
             shutil.copy2(locks_tpl, locks_dst)
             print("[bot] 已写入空白 locks.md 资源锁表")
 
-    if role == "optional-triage":
-        routing_dst = target / "routing.yaml"
-        if routing_dst.exists():
-            print("[bot] 已存在 routing.yaml，保持原样未覆盖。")
+    if role == "message-triage":
+        sop_dst = target / "sop.md"
+        if sop_dst.exists():
+            print("[bot] 已存在消息分诊官独享 sop.md，保持原样未覆盖。")
         else:
-            shutil.copy2(tpl_dir / "routing.example.yaml", routing_dst)
-            print("[bot] 已写入 routing.yaml 示例模板（含占位身份，请本机填写，切勿外发）。")
+            shutil.copy2(tpl_dir / "sop.md", sop_dst)
+            print("[bot] 已写入消息分诊官低频细则 sop.md")
+
+        rot_tpl = tpl_dir / "skills/rotate-triage/rotate.py"
+        rot_dst = target / "skills/rotate-triage/rotate.py"
+        rot_dst.parent.mkdir(parents=True, exist_ok=True)
+        if rot_dst.exists():
+            shutil.copy2(rot_dst, rot_dst.with_name(f"rotate.py.bak-{ts}"))
+        shutil.copy2(rot_tpl, rot_dst)
+        rot_dst.chmod(0o755)
+        print(f"[bot] 已安装换壳脚本 skills/rotate-triage/rotate.py -> {rot_dst}")
+
+        (target / "specs").mkdir(parents=True, exist_ok=True)
+        ex_dst = target / "specs.example.md"
+        if not ex_dst.exists():
+            shutil.copy2(tpl_dir / "specs.example.md", ex_dst)
+            print(f"[bot] 已写入轨道档案骨架示例 {ex_dst}（参考后可自建 specs/<track>.md）")
 
     print("完成。重启或新开该 Bot 会话即可按新 SOUL 工作。")
 

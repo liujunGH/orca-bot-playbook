@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # 将分享包模板应用到已在 Orca UI 创建好的 Bot，并可安装 Kimi 子代理、共享指南与自写 Skills。
-# 绝不创建/删除 Bot，绝不覆盖已有 MEMORY.md、sop.md、locks.md、routing.yaml，绝不修改 Orca 管理的 AGENTS.md/bot.json。
+# 绝不创建/删除 Bot，绝不覆盖已有 MEMORY.md、sop.md、locks.md，绝不修改 specs/*.md，绝不修改 Orca 管理的 AGENTS.md/bot.json。
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -25,7 +25,7 @@ Usage:
   scripts/apply-templates.sh --install-kimi --install-skills --install-guides
 
 角色模板 (--role):
-  project-delivery | qa-reviewer | release-manager | planner | daily-assistant | optional-triage
+  project-delivery | qa-reviewer | release-manager | planner | daily-assistant | message-triage
 
 选项:
   --project-name <名称>    替换模板中的 {{PROJECT_NAME}}（默认取 --bot-name）
@@ -38,7 +38,7 @@ Usage:
 安全行为:
   - 按 ~/.orca/bots/*/bot.json 的 name 精确匹配目标 Bot 目录（可用环境变量 ORCA_BOTS_DIR 覆盖根目录用于测试）。
   - 覆写 SOUL.md 前自动备份为 SOUL.md.bak-YYYYMMDD-HHMMSS。
-  - 目标已有 MEMORY.md、sop.md、locks.md 或 routing.yaml 时保持原样不动。
+  - 目标已有 MEMORY.md、sop.md 或 locks.md 时保持原样不动；消息分诊官真实轨道档案 specs/*.md 绝不触碰。
 EOF
 }
 
@@ -219,12 +219,25 @@ if [[ "$ROLE" == "project-delivery" ]]; then
   fi
 fi
 
-if [[ "$ROLE" == "optional-triage" ]]; then
-  if [[ -f "$TARGET_DIR/routing.yaml" ]]; then
-    echo "[bot] 已存在 routing.yaml，保持原样未覆盖。"
+if [[ "$ROLE" == "message-triage" ]]; then
+  if [[ -f "$TARGET_DIR/sop.md" ]]; then
+    echo "[bot] 已存在消息分诊官独享 sop.md，保持原样未覆盖。"
   else
-    cp "$TPL_DIR/routing.example.yaml" "$TARGET_DIR/routing.yaml"
-    echo "[bot] 已写入 routing.yaml 示例模板（含占位身份，请本机填写，切勿外发）。"
+    cp "$TPL_DIR/sop.md" "$TARGET_DIR/sop.md"
+    echo "[bot] 已写入消息分诊官低频细则 sop.md"
+  fi
+  mkdir -p "$TARGET_DIR/skills/rotate-triage"
+  ROT_DST="$TARGET_DIR/skills/rotate-triage/rotate.py"
+  if [[ -f "$ROT_DST" ]]; then
+    cp "$ROT_DST" "$ROT_DST.bak-$STAMP"
+  fi
+  cp "$TPL_DIR/skills/rotate-triage/rotate.py" "$ROT_DST"
+  chmod +x "$ROT_DST"
+  echo "[bot] 已安装换壳脚本 skills/rotate-triage/rotate.py -> $ROT_DST"
+  mkdir -p "$TARGET_DIR/specs"
+  if [[ ! -f "$TARGET_DIR/specs.example.md" ]]; then
+    cp "$TPL_DIR/specs.example.md" "$TARGET_DIR/specs.example.md"
+    echo "[bot] 已写入轨道档案骨架示例 $TARGET_DIR/specs.example.md"
   fi
 fi
 
