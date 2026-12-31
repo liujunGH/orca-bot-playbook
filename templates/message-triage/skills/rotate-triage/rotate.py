@@ -25,13 +25,16 @@
 1. 以旧分诊 Chat 标准标题（去掉已有「（归档 YYYYMMDD）」后缀）作 --subject，正文首行 `换壳续接：<track>` + 最新 spec 全文，
    调 `orca orchestration send --to bot:消息分诊官 --chat new --type handoff` 新建壳；轮询找到新壳并等 lastTurn settled。
 2. 重绑该轨道所有钉钉规则（`watch.py patch --id <id> --target-chat <newChat>`）与 WOS 规则
-   （`wos-watch.py patch --id <id> --target-chat <newChat>`，原位更新不删不重建），逐条回读核验 target 等于新 Chat。
-3. 旧分诊 Chat best-effort 改名 `<标题>（归档 YYYYMMDD）` → `orca bot chats close <old> --bot 消息分诊官` 并复查
-   closed==true；close 被拒/失败则回退改名、保留规则指向、中止且不改 spec。
-4. 成功后重读最新 spec 文件，仅原子替换头部 JSON 元数据块（更新 currentTriageChat、previousChats、lastRotatedAt），
-   用临时文件 + os.replace 落盘，避免覆盖换壳期间正文的最新改动；写后回读校验。
+   （`wos-watch.py patch --id <id> --target-chat <newChat>`，原位更新不删不重建），逐条回读核验 target 等于新 Chat；
+   任一失败则全量回滚已重绑规则到旧 Chat 并中止（退出码 2，spec 不动）。
+3. 原子写回 spec（重读最新 spec，仅替换头部 JSON 元数据块：更新 currentTriageChat、previousChats、lastRotatedAt）
+   并回读校验——此时规则、spec、新壳三方一致，消除「规则已切新壳、spec 仍写旧壳」的脑裂。
+4. 旧壳收尾：best-effort 改名 `<标题>（归档 YYYYMMDD）`（失败只记 warning，不回滚），随后尝试
+   `orca bot chats close <old> --bot 消息分诊官` 并复查 closed==true；若被 Orca 拒绝（如历史 Run / 未答复
+   open_bot_requests）或关闭失败，**不回退改名、不回滚规则、不回滚 spec**，记录 warnings
+   （oldChatClosed=false、closeStatus=refused|failed、closeReason）并正常返回退出码 0。
 
-退出码：0=换壳成功 / --check-only 有到期且空闲；1=无到期或全部忙碌；2=运行错误。
+退出码：0=换壳成功（含旧壳 close 被拒的优雅降级）/ --check-only 有到期且空闲；1=无到期或全部忙碌；2=运行错误。
 """
 
 import argparse
@@ -453,8 +456,19 @@ def _rebind_all_rules(dt_ids, wos_ids, new_chat: str, old_chat: str):
         raise RotationError(f"规则重绑失败中止（新壳未启用）: {exc}{detail}") from exc
 
 
+def classify_close_failure(error_text: str) -> str:
+    """区分 Orca 有意拒绝（refused）与一般关闭失败，用于降级告警分类。"""
+    lowered = (error_text or "").lower()
+    if "refused" in lowered or "running workers, unread mail or an unanswered request" in lowered:
+        return "refused"
+    return "failed"
+
+
 def rotate_track(spec_path: Path, meta: dict, track: str, old_chat: dict, chats, args):
-    """单轨道真实换壳：建新壳并 settled -> 重绑并回读校验规则 -> 归档/关闭旧壳 -> 成功才原子回写 spec。"""
+    """单轨道真实换壳（消除脑裂顺序）：
+    建新壳并 settled -> 重绑并回读校验规则（失败回滚规则、spec 不动）-> 原子回写 spec 并回读
+    -> 旧壳归档改名 + best-effort close（被拒/失败保留归档改名与已切通的新壳/规则/spec，记 warnings 正常退出 0）。
+    """
     old_id = old_chat["id"]
     old_title = strip_archive_suffix(str(old_chat.get("title") or meta.get("title") or ""))
     if not old_title:
@@ -479,47 +493,12 @@ def rotate_track(spec_path: Path, meta: dict, track: str, old_chat: dict, chats,
     new_chat_id = new_chat["id"]
     wait_for_new_chat_settled(new_chat_id, send_started_ms, args)
 
+    # ② 规则重绑 + 逐条回读校验；任一失败全量回滚已重绑规则到旧壳并中止（spec 不动）
     dt_ids = [rid for rid in (meta.get("dingtalkRules") or []) if isinstance(rid, str) and rid]
     wos_ids = [rid for rid in (meta.get("wosRules") or []) if isinstance(rid, str) and rid]
     _rebind_all_rules(dt_ids, wos_ids, new_chat_id, old_id)
 
-    archive_title = f"{old_title}（{ARCHIVE_MARK} {datetime.now().strftime('%Y%m%d')}）"
-    archived = False
-    rename_error = None
-    try:
-        rename_chat(old_id, archive_title)
-        fresh = list_bot_chats()
-        old_entry = next((c for c in fresh if c.get("id") == old_id), None)
-        if old_entry and archive_title in str(old_entry.get("title") or ""):
-            archived = True
-        else:
-            rename_error = "rename_not_applied"
-    except Exception as exc:
-        rename_error = str(exc)
-
-    def _rollback_rename():
-        if archived:
-            try:
-                rename_chat(old_id, old_title)
-            except Exception:
-                pass
-
-    try:
-        close_chat(old_id)
-    except Exception as exc:
-        _rollback_rename()
-        raise RotationError(
-            f"关闭旧分诊 Chat 失败（{old_id}）: {exc}；新壳 {new_chat_id} 已建并 settled，规则指向保留在新壳，spec 未改动"
-        ) from exc
-
-    fresh = list_bot_chats()
-    old_entry = next((c for c in fresh if c.get("id") == old_id), None)
-    if not (old_entry and old_entry.get("closed")):
-        _rollback_rename()
-        raise RotationError(
-            f"关闭旧分诊 Chat 被拒绝或未生效（{old_id} 仍为 open）；新壳 {new_chat_id} 已建并 settled，规则指向保留在新壳，spec 未改动"
-        )
-
+    # ③ 原子写回 spec 并回读校验：此时规则、spec、新壳三方一致
     now_iso = datetime.now().astimezone().isoformat(timespec="seconds")
 
     def _mutate(latest_meta):
@@ -536,6 +515,55 @@ def rotate_track(spec_path: Path, meta: dict, track: str, old_chat: dict, chats,
     if verify_meta.get("currentTriageChat") != new_chat_id:
         raise RotationError(f"spec 回读校验失败：currentTriageChat={verify_meta.get('currentTriageChat')!r}，期望 {new_chat_id}")
 
+    # ④ 旧壳收尾：归档改名（best-effort）+ close（被拒/失败优雅降级，不回滚）
+    warnings = []
+    archive_title = f"{old_title}（{ARCHIVE_MARK} {datetime.now().strftime('%Y%m%d')}）"
+    archived = False
+    rename_error = None
+    try:
+        rename_chat(old_id, archive_title)
+        fresh = list_bot_chats()
+        old_entry = next((c for c in fresh if c.get("id") == old_id), None)
+        if old_entry and archive_title in str(old_entry.get("title") or ""):
+            archived = True
+        else:
+            rename_error = "rename_not_applied"
+    except Exception as exc:
+        rename_error = str(exc)
+    if not archived:
+        warnings.append(f"旧壳归档改名未生效（{old_id}）: {rename_error or 'unknown'}")
+
+    old_chat_closed = False
+    close_status = "closed"
+    close_reason = ""
+    try:
+        close_res = close_chat(old_id)
+        entries = ((close_res or {}).get("result") or {}).get("chats") if isinstance(close_res, dict) else None
+        close_entry = (
+            next((c for c in entries if isinstance(c, dict) and c.get("chatId") == old_id), None)
+            if isinstance(entries, list)
+            else None
+        )
+        if close_entry and close_entry.get("status") == "refused":
+            close_reason = str(close_entry.get("reason") or "refused")
+            close_status = classify_close_failure(f"refused {close_reason}")
+        else:
+            fresh = list_bot_chats()
+            old_entry = next((c for c in fresh if c.get("id") == old_id), None)
+            if old_entry and old_entry.get("closed"):
+                old_chat_closed = True
+            else:
+                close_status = "failed"
+                close_reason = "close returned but old chat is still open"
+    except Exception as exc:
+        close_reason = str(exc)
+        close_status = classify_close_failure(close_reason)
+    if not old_chat_closed:
+        warnings.append(
+            f"旧壳未关闭（{old_id}），closeStatus={close_status}，原因：{close_reason}；"
+            "已保留归档改名、规则与 spec 均已切到新壳，可待人工或下次巡检处理"
+        )
+
     return {
         "track": track,
         "oldChat": old_id,
@@ -547,7 +575,11 @@ def rotate_track(spec_path: Path, meta: dict, track: str, old_chat: dict, chats,
         "archived": archived,
         "archivedTitle": archive_title if archived else None,
         "renameError": rename_error,
-        "closedOld": True,
+        "oldChatClosed": old_chat_closed,
+        "closedOld": old_chat_closed,
+        "closeStatus": close_status,
+        "closeReason": close_reason,
+        "warnings": warnings,
         "rotatedAt": now_iso,
     }
 
@@ -678,6 +710,10 @@ def run(args):
         rotated.append(result)
         entry["rotated"] = True
         entry["newChat"] = result["newChat"]
+        entry["oldChatClosed"] = result.get("oldChatClosed", False)
+        entry["warnings"] = list(result.get("warnings") or [])
+        for warning in result.get("warnings") or []:
+            print(f"WARNING: {track}: {warning}", file=sys.stderr)
 
     print(
         json.dumps(
@@ -688,6 +724,7 @@ def run(args):
                 "rotated": rotated,
                 "skipped": skipped,
                 "failed": failed,
+                "warnings": [w for item in rotated for w in (item.get("warnings") or [])],
                 "tracks": tracks,
             },
             ensure_ascii=False,

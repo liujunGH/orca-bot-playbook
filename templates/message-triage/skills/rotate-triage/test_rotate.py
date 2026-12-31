@@ -263,19 +263,16 @@ class RotateFlowTests(RotateTestBase):
     def test_rotate_happy_path_preserves_standard_title_and_atomic_spec_write(self):
         path, _ = self.write_spec(rotated_days_ago=1.0)
         self._setup_state(old_title="order交付: APS-V1.0.2 分诊（归档 20261225）")
-        self.verify_dt.return_value = "triage-new"
         self.verify_wos.return_value = "triage-new"
 
-        # 模拟换壳途中别人改了 spec 正文（防 lost-update）
-        def _close_with_concurrent_edit(cid):
-            self.state["closed_calls"].append(cid)
-            for c in self.state["chats"]:
-                if c["id"] == cid:
-                    c["closed"] = True
+        # 模拟换壳途中别人改了 spec 正文（防 lost-update）：在规则回读校验阶段（写 spec 之前）并发改正文
+        def _verify_with_concurrent_edit(rule_id, new_chat):
             text = path.read_text(encoding="utf-8")
-            path.write_text(text + "- 换壳期间新增口径\n", encoding="utf-8")
+            if "- 换壳期间新增口径" not in text:
+                path.write_text(text + "- 换壳期间新增口径\n", encoding="utf-8")
+            return new_chat
 
-        self.close.side_effect = _close_with_concurrent_edit
+        self.verify_dt.side_effect = _verify_with_concurrent_edit
 
         code, stdout, err = self.run_main("--force")
         self.assertEqual(code, 0, err)
@@ -288,6 +285,11 @@ class RotateFlowTests(RotateTestBase):
         self.assertEqual(self.state["subject"], "order交付: APS-V1.0.2 分诊")
         self.assertTrue(rotated["archived"])
         self.assertIn("归档", rotated["archivedTitle"])
+        self.assertTrue(rotated["oldChatClosed"])
+        self.assertTrue(rotated["closedOld"])
+        self.assertEqual(rotated["closeStatus"], "closed")
+        self.assertEqual(rotated["warnings"], [])
+        self.assertEqual(data["warnings"], [])
         self.assertEqual(self.state["closed_calls"], ["triage-old"])
 
         self.patch_dt.assert_called_once_with("rule_dt_1", "triage-new")
@@ -332,34 +334,99 @@ class RotateFlowTests(RotateTestBase):
         self.assertEqual(self.patch_dt.call_args_list, [mock.call("rule_dt_1", "triage-new"), mock.call("rule_dt_1", "triage-old")])
         self.assertEqual(self.patch_wos.call_args_list, [mock.call("rule_wos_1", "triage-new"), mock.call("rule_wos_1", "triage-old")])
 
-    def test_close_exception_rolls_back_rename_and_keeps_spec(self):
-        path, original = self.write_spec(rotated_days_ago=1.0)
+    def test_close_exception_refused_degrades_gracefully(self):
+        path, _ = self.write_spec(rotated_days_ago=1.0)
         self._setup_state()
-        self.close.side_effect = RuntimeError("close refused")
+        self.verify_dt.return_value = "triage-new"
+        self.verify_wos.return_value = "triage-new"
+        self.close.side_effect = rotate.RotationError(
+            '命令失败 (1): orca bot chats close triage-old --bot 消息分诊官 --json: '
+            '{"ok": true, "result": {"chats": [{"chatId": "triage-old", "status": "refused", '
+            '"reason": "It has running workers, unread mail or an unanswered request."}]}}'
+        )
 
         code, stdout, err = self.run_main("--force")
-        self.assertEqual(code, 2)
-        self.assertIn("关闭旧分诊 Chat 失败", err)
-        self.assertEqual(path.read_text(encoding="utf-8"), original)
-        # 改名先归档、失败回退为标准标题
-        old_title = "order交付: APS-V1.0.2 分诊"
-        archived_name = self.rename.call_args_list[0][0][1]
-        self.assertIn(ARCHIVE_TEXT, archived_name)
-        self.assertEqual(self.rename.call_args_list[1], mock.call("triage-old", old_title))
-        self.assertEqual(self.state["chats"][0]["title"], old_title)
-        self.assertEqual(self.parse_stdout(stdout)["rotated"], [])
-        # 规则指向保留在新壳
+        self.assertEqual(code, 0, err)
+        self.assertIn("WARNING:", err)
+        data = self.parse_stdout(stdout)
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["failed"], [])
+        rotated = data["rotated"][0]
+        self.assertEqual(rotated["newChat"], "triage-new")
+        self.assertTrue(rotated["archived"])
+        self.assertFalse(rotated["oldChatClosed"])
+        self.assertFalse(rotated["closedOld"])
+        self.assertEqual(rotated["closeStatus"], "refused")
+        self.assertIn("running workers, unread mail or an unanswered request", rotated["closeReason"])
+        self.assertTrue(rotated["warnings"])
+        self.assertEqual(data["warnings"], rotated["warnings"])
+        self.assertFalse(data["tracks"][0]["oldChatClosed"])
+        self.assertEqual(data["tracks"][0]["warnings"], rotated["warnings"])
+
+        # 不回滚规则、不回退归档改名、spec 保持已切新壳（三方一致）
         self.assertEqual(self.patch_dt.call_args_list, [mock.call("rule_dt_1", "triage-new")])
+        self.assertEqual(self.patch_wos.call_args_list, [mock.call("rule_wos_1", "triage-new")])
+        self.assertEqual(self.verify_dt.call_args_list, [mock.call("rule_dt_1", "triage-new")])
+        self.assertEqual(self.verify_wos.call_args_list, [mock.call("rule_wos_1", "triage-new")])
+        self.assertEqual(len(self.rename.call_args_list), 1)
+        self.assertIn(ARCHIVE_TEXT, self.state["chats"][0]["title"])
+        self.assertEqual(self.state["chats"][0]["title"], rotated["archivedTitle"])
+        self.close.assert_called_once_with("triage-old")
+        meta, _text, _span = rotate.parse_spec(path)
+        self.assertEqual(meta["currentTriageChat"], "triage-new")
+        self.assertEqual(meta["previousChats"], ["triage-old"])
 
-    def test_close_not_effective_aborts(self):
-        path, original = self.write_spec(rotated_days_ago=1.0)
+    def test_close_structured_refused_result_degrades_gracefully(self):
+        path, _ = self.write_spec(rotated_days_ago=1.0)
         self._setup_state()
-        self.close.side_effect = lambda cid: None  # Orca 未真正关闭
+        self.verify_dt.return_value = "triage-new"
+        self.verify_wos.return_value = "triage-new"
+        self.close.side_effect = lambda cid: {
+            "ok": True,
+            "result": {
+                "chats": [
+                    {
+                        "chatId": cid,
+                        "status": "refused",
+                        "reason": "It has running workers, unread mail or an unanswered request.",
+                    }
+                ]
+            },
+        }
 
-        code, _stdout, err = self.run_main("--force")
-        self.assertEqual(code, 2)
-        self.assertIn("被拒绝或未生效", err)
-        self.assertEqual(path.read_text(encoding="utf-8"), original)
+        code, stdout, err = self.run_main("--force")
+        self.assertEqual(code, 0, err)
+        data = self.parse_stdout(stdout)
+        rotated = data["rotated"][0]
+        self.assertFalse(rotated["oldChatClosed"])
+        self.assertEqual(rotated["closeStatus"], "refused")
+        self.assertIn("running workers", rotated["closeReason"])
+        self.assertTrue(rotated["archived"])
+        self.assertIn(ARCHIVE_TEXT, self.state["chats"][0]["title"])
+        meta, _text, _span = rotate.parse_spec(path)
+        self.assertEqual(meta["currentTriageChat"], "triage-new")
+
+    def test_close_not_effective_degrades_as_failed(self):
+        path, _ = self.write_spec(rotated_days_ago=1.0)
+        self._setup_state()
+        self.verify_dt.return_value = "triage-new"
+        self.verify_wos.return_value = "triage-new"
+        self.close.side_effect = lambda cid: None  # Orca 调用成功但旧壳仍未关闭
+
+        code, stdout, err = self.run_main("--force")
+        self.assertEqual(code, 0, err)
+        data = self.parse_stdout(stdout)
+        rotated = data["rotated"][0]
+        self.assertFalse(rotated["oldChatClosed"])
+        self.assertEqual(rotated["closeStatus"], "failed")
+        self.assertIn("still open", rotated["closeReason"])
+        self.assertTrue(rotated["warnings"])
+        self.assertTrue(rotated["archived"])
+        self.assertIn(ARCHIVE_TEXT, self.state["chats"][0]["title"])
+        meta, _text, _span = rotate.parse_spec(path)
+        self.assertEqual(meta["currentTriageChat"], "triage-new")
+        self.assertEqual(meta["previousChats"], ["triage-old"])
+        self.assertEqual(self.patch_dt.call_args_list, [mock.call("rule_dt_1", "triage-new")])
 
     def test_send_handoff_uses_subject_and_body_first_line(self):
         captured = {}

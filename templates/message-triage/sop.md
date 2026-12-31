@@ -23,7 +23,7 @@
   - **执行与透明留痕**：调用 `python3 ~/.agents/skills/dingtalk-watch/scripts/watch.py exclude add --id <ruleId> --pattern '<多特征正则>'` 热生效，将已下沉条目记入 `./specs/<track>.md` 的「已下沉插件屏蔽」区，并给对应项目目标 Chat 发 1 行极简提示（说明已下沉的噪音模板，以及误拦可用 `watch.py filtered` / `replay` 找回）。
 - **换壳续接**（消息正文首行为 `换壳续接：<track>`，非标题匹配）：接管上下文档案即可，仅回复 `已接管 <track>`；新壳已由 `rotate.py` 原子回写 `currentTriageChat`/`previousChats`/`lastRotatedAt`，无需再手改档案。
 - **项目 Bot 换壳（`targetChat` 变更）**：收到项目 Bot 的换壳通知（写明 `track` 与旧/新 Chat ID）后，直接执行 `python3 skills/rotate-triage/switch-target.py --track <track> --to-chat <新ChatID> --dry-run` 先看报告，再正式执行同一命令去掉 `--dry-run`；**绝不修改分诊官名下监听规则的 `targetChat`/`targetChatId`，也不手改档案 `targetChat`**（监听规则始终只投 `currentTriageChat`，只切档案 `targetChat`）。脚本退出非 0（如规则目标漂移阻断）时先人工排查并如实告知项目 Bot；成功后把结构化回执（`targetChat` 已切、规则仍指向 `currentTriageChat`、待迁移的直连规则/Automations 清单）回执给对方。
-- **换壳巡检任务**（由定时自动化唤醒）：仅执行 `python3 skills/rotate-triage/rotate.py` 将达标且空闲的轨道切到新壳（脚本自做忙碌守卫、规则原位 patch+回读核验、旧壳归档关闭与 spec 原子回写；退出码 0=已换壳/有到期空闲，1=无到期或全忙，2=运行错误），完成后输出 `NO_REPLY`。
+- **换壳巡检任务**（由定时自动化唤醒）：仅执行 `python3 skills/rotate-triage/rotate.py` 将达标且空闲的轨道切到新壳（脚本自做忙碌守卫 → 规则原位 patch+回读核验 → 原子回写 spec 并回读 → 旧壳归档改名+best-effort close，规则/spec/新壳始终一致；若旧壳因 Orca 历史 Run/未答复 open_bot_requests 被拒关或关闭失败，保留归档改名、不回滚规则与 spec、记 warning 并照常退出 0，输出 `oldChatClosed=false` 与告警原因；退出码 0=已换壳/有到期空闲，1=无到期或全忙，2=运行错误），完成后输出 `NO_REPLY`。
 - **退订/收尾**：调用 `watch.py remove`（及已安装时的 `wos-watch.py remove`）回收对应规则，在 `./specs/<track>.md` 中把 `"status"` 改为 `"closed"` 并简短确认。
 
 
