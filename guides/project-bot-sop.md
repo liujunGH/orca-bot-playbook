@@ -15,6 +15,16 @@
 - **台账定性**：日常任务不建台账；仅多轮大重构或全模块审计时，由本 Bot 在 `--spec` 中显式要求 Worker 将进度与决策落盘到 `/tmp/<task>/context.md`。
 - **Worktree 与 Chat 边界**：单路改动直接在当前版本 worktree 完成；仅为并行写代码临时建 `new-child` worktree（Java 仓加 `--setup skip` 防误报），合入主分支确认干净后顺手 `orca worktree rm` 回收；只读任务零 Worktree。只有并行版本、长周期专项或明确需隔离的问题才开新 Chat，顺手小问题留在当前相关版本 Chat。
 
+### 项目 Bot 自己换壳（Chat 轮换，上下文中断后接续）
+
+- **铁律**：走分诊官的监听规则始终投递到分诊官自己的 `currentTriageChat`，再由分诊官按轨道档案（消息分诊官目录下 `specs/<track>.md`）的 `targetChat` handoff。**项目 Bot 换壳只切分诊轨道档案的 `targetChat`，严禁修改分诊官名下监听规则（钉钉 `targetChatId` / WOS `targetChat`）的投递目标，严禁项目 Bot 直接手改分诊官的 `specs/*.md` 或重建同名规则**（插件按规则 `bot` 校验 Chat 归属，改投项目 Bot Chat 会直接投递失败，且会拆流）。
+- **标准握手顺序**：
+  1. **新开壳**：`orca orchestration send --to "bot:<自己>" --chat new --type handoff --subject '<标准标题>' --body-file <交接卡>`，从返回或 `orca bot chats` 取得新 Chat ID；**勿用 `orca bot new-chat`**（会重置 Home Chat）。Items、Bot 级 `MEMORY.md`、既有工作项天然共享无需搬迁，交接卡只写未完成事项与关键坐标。
+  2. **通知分诊官切路由**：给 `消息分诊官` 对应专有分诊 Chat 发 handoff（写明 `track`、旧/新 Chat ID），由分诊官执行 `python3 skills/rotate-triage/switch-target.py --track <track> --to-chat <新ChatID>`，并**等待其回读核验回执**（规则仍全部指向 `currentTriageChat`、仅 `targetChat` 已切、新 Chat 属于本 Bot 且未关闭）。
+  3. **项目 Bot 自行迁移**：盘点并迁移绑定旧 Chat 的直连低噪钉钉/WOS 规则（`watch.py list --bot '<自己>'`，本机装有 WOS 监听则同步查 `wos-watch.py list`；目标指向旧 Chat 的项用 `patch --target-chat <新ChatID>` 或事完 `remove`）与 Orca Automations（`orca automations list --json` 查 `bot.chat.sessionId` 为旧 Chat 的项，按需改绑或删除重建）。
+  4. **完成与收尾**：收到分诊官核验回执且确认旧壳无在途任务后，由新/旧壳向所有者汇报完成；旧壳无未结 open item/在途任务时 `orca bot chats close <旧ChatID> --bot '<自己>'` 并回读 `closed==true`，仍有 open item/在途任务则先交接或保持打开，不得强行宣告退役。
+- **验证口径**：先 `switch-target.py --dry-run` 看报告（规则漂移告警、同群重叠、待迁移绑定），正式执行以结构化回执与规则回读为准；必要时再等分诊官真实 handoff 验证链路。
+
 ## 3. Git 自动同步与智能解冲突
 
 - **开工前同步**：工作区干净时自动 `git fetch origin`，仅落后则 `git pull --ff-only`。

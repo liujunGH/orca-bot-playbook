@@ -19,10 +19,13 @@ description: 按需增、查、删本机 Orca 钉钉实时监听规则（基于 
 
 脚本路径：`~/.agents/skills/dingtalk-watch/scripts/watch.py`
 
-### 1. 查看所有监听规则与连接状态
+### 1. 查看监听规则与连接状态
 ```bash
 python3 ~/.agents/skills/dingtalk-watch/scripts/watch.py list
+python3 ~/.agents/skills/dingtalk-watch/scripts/watch.py list --bot '<Bot名>' --target-chat '<chatId>'
+python3 ~/.agents/skills/dingtalk-watch/scripts/watch.py get --id '<规则ID>'
 ```
+- `list` 支持按 `--bot`、`--target-chat` 过滤（`summary` 按过滤后结果统计）；`get --id` 精确输出单条规则 JSON，不存在退出非 0。
 
 ### 2. 新增 / 更新定向直达监听（热生效，不重启插件）
 ```bash
@@ -92,12 +95,16 @@ python3 ~/.agents/skills/dingtalk-watch/scripts/watch.py replay '<messageId>'
 
 
 ### 7. 局部安全更新已有规则（`patch`，按需局部改通用字段）
-> `add` 是**全量字段 upsert**（未传的 `--targets`、`--pattern` 等会按默认值覆盖原值！）。只想给已有规则改触发正则、追加监听目标或续 TTL 时，用 `patch`——先 `list` 读原规则，只改你显式传入的字段，原 `kind`/`targets`/`targetChatId`/`excludePatterns`/`allowedSenders`/`priority`/`exclusive` 全部保留。注意三点边界：
-> ① `add` 与 `patch` 均支持 `--priority <整数>`（优先级）与 `--exclusive` / `--no-exclusive`（独占开关；`add` 默认 `priority=0`、`exclusive=false`，`patch` 不传则保留原值）；仅 `allowedSenders`（限定发送人）仍需用 `add --senders` 或在面板设置（`patch` 不改 `allowedSenders`）；
-> ② 插件**每条消息只投递给唯一胜出规则**（命中含 `exclusive: true` 的规则时按 `priority` 取最高者并跳过其余，否则按规则列表顺序取首条）。扩 `prefix`/`targets` 时不要吞并其他轨道的监听范围（否则会把对方消息抢走过来）；若确需在同群建「特定人专项规则」，用 `add --senders ... --priority 20 --exclusive` 显式配好优先级（先 `list` 核对现有规则 `priority`，既防被通用规则抢占，也防误抢通用规则原有放行）；
-> ③ 分诊官处理「临时盯群里某人一句回复」时，优先改轨道档案 `./specs/<track>.md` 的语义放行口径（0 规则变更），`patch` 只用于确需扩底层规则覆盖面的场景：
+> `add` 是**全量字段 upsert**（未传的 `--targets`、`--pattern` 等会按默认值覆盖原值！）。只想给已有规则改目标 Chat、改触发正则、追加监听目标、启停或续 TTL 时，用 `patch`——先 `list` 读原规则，只改你显式传入的字段，原 `kind`/`targets`/`targetChatId`/`excludePatterns`/`allowedSenders`/`priority`/`exclusive` 全部保留。注意边界：
+> ① `patch` 支持 `--target-chat`（换目标 Chat）、`--bot`、`--name`、`--enable` / `--disable`、`--expires-at <ISO>` 或 `--ttl-hours <n>`（`--ttl-hours 0` 表示改为永久、清空到期时间）、`--dry-run`；`add` 与 `patch` 均支持 `--priority <整数>` 与 `--exclusive` / `--no-exclusive`（`add` 默认 `priority=0`、`exclusive=false`，`patch` 不传则保留原值）；仅 `allowedSenders`（限定发送人）仍需用 `add --senders` 或在面板设置（`patch` 不改 `allowedSenders`）；
+> ② **投递前置校验**：`add` 与 `patch` 写入前都会本地调用 `orca bot chats --bot <effectiveBot> --all --json` 校验目标 Chat 属于规则 `bot` 名下且未关闭（不匹配/已关闭直接报错退出非 0）；规则 `bot` 与目标 Chat 所属 Bot 必须一致（例如 `消息分诊官` 名下的规则只能投 `消息分诊官` 的 Chat，不能投项目 Bot 的 Chat）。应急时才用 `--skip-chat-check`；
+> ③ 插件**每条消息只投递给唯一胜出规则**（命中含 `exclusive: true` 的规则时按 `priority` 取最高者并跳过其余，否则按规则列表顺序取首条）。扩 `prefix`/`targets` 时不要吞并其他轨道的监听范围（否则会把对方消息抢走过来）；若确需在同群建「特定人专项规则」，用 `add --senders ... --priority 20 --exclusive` 显式配好优先级（先 `list` 核对现有规则 `priority`，既防被通用规则抢占，也防误抢通用规则原有放行）；
+> ④ 分诊官处理「临时盯群里某人一句回复」时，优先改轨道档案 `./specs/<track>.md` 的语义放行口径（0 规则变更），`patch` 只用于确需扩底层规则覆盖面或换壳重绑目标 Chat 的场景：
 
 ```bash
+# 换目标 Chat（换壳重绑；写入前自动校验 bot↔Chat 归属，可先 --dry-run）
+python3 ~/.agents/skills/dingtalk-watch/scripts/watch.py patch   --id 'demo_group_watch'   --target-chat '<新ChatID>'
+
 # 合并新主题正则（建议用括号分组并原正则保留，如 '(原正则)|(新主题1|新主题2)'）
 python3 ~/.agents/skills/dingtalk-watch/scripts/watch.py patch   --id 'demo_group_watch'   --pattern '(原主题正则)|(新主题关键词)'
 

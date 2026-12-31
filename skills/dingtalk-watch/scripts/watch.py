@@ -63,6 +63,37 @@ def run_orca_json(args):
     return json.loads(raw)
 
 
+def fetch_bot_chats(bot: str):
+    data = run_orca_json(["bot", "chats", "--bot", bot, "--all"])
+    return (data.get("result") or {}).get("chats") or []
+
+
+def validate_target_chat(bot: str, target_chat: str, skip_check: bool = False):
+    """投递前置校验：listener 插件只允许把规则投递到规则 bot 名下的未关闭 Chat。"""
+    if skip_check or not target_chat:
+        return
+    try:
+        chats = fetch_bot_chats(bot)
+    except Exception as exc:
+        print(f"无法校验目标 Chat 归属（bot={bot}）：{exc}", file=sys.stderr)
+        sys.exit(2)
+    chat = next((c for c in chats if isinstance(c, dict) and c.get("id") == target_chat), None)
+    if chat is None:
+        print(
+            f"目标 Chat 不属于 Bot「{bot}」：{target_chat}。"
+            f"规则 bot 必须是目标 Chat 的所属 Bot（可用 `orca bot chats --bot '{bot}' --all --json` 核对）。"
+            "确需跳过校验可加 --skip-chat-check。",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+    if chat.get("closed"):
+        print(
+            f"目标 Chat 已关闭，不能作为投递目标：{target_chat}（bot={bot}）。确需跳过校验可加 --skip-chat-check。",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+
+
 def resolve_plugin_key(explicit_key: str = None) -> str:
     key = explicit_key or os.environ.get("DINGTALK_COPILOT_PLUGIN_KEY") or ""
     data = run_orca_json(["plugin", "list"])
@@ -220,23 +251,53 @@ def call_plugin(method: str, data=None):
     return parsed.get("result", {}).get("result")
 
 
-def cmd_list(_args):
+def _all_rules():
+    res = call_plugin("bridge.listRules")
+    rules = res.get("rules") if isinstance(res, dict) else []
+    return rules if isinstance(rules, list) else []
+
+
+def _filter_rules(rules, bot=None, target_chat=None):
+    filtered = [r for r in rules if isinstance(r, dict)]
+    if bot:
+        filtered = [r for r in filtered if r.get("bot") == bot]
+    if target_chat:
+        filtered = [r for r in filtered if r.get("targetChatId") == target_chat]
+    return filtered
+
+
+def cmd_list(args):
     res = call_plugin("bridge.listRules")
     rules = res.get("rules") if isinstance(res, dict) else []
     if not isinstance(rules, list):
         rules = []
+    rules = _filter_rules(rules, getattr(args, "bot", None), getattr(args, "target_chat", None))
     temporary = sum(
         1 for rule in rules
         if isinstance(rule, dict) and str(rule.get("expiresAt") or "").strip()
     )
     output = dict(res) if isinstance(res, dict) else {"rules": rules}
+    output["rules"] = rules
     output["summary"] = {
         "total": len(rules),
         "permanent": len(rules) - temporary,
         "temporary": temporary,
         "maxRules": MAX_RULES,
     }
+    if getattr(args, "bot", None):
+        output["filter"] = {"bot": args.bot, "targetChat": getattr(args, "target_chat", "") or ""}
+    elif getattr(args, "target_chat", None):
+        output["filter"] = {"bot": "", "targetChat": args.target_chat}
     print(json.dumps(output, ensure_ascii=False, indent=2))
+
+
+def cmd_get(args):
+    rules = _all_rules()
+    rule = next((item for item in rules if isinstance(item, dict) and item.get("id") == args.id), None)
+    if rule is None:
+        print(f"规则不存在：{args.id}", file=sys.stderr)
+        sys.exit(1)
+    print(json.dumps(rule, ensure_ascii=False, indent=2))
 
 
 def cmd_filtered(_args):
@@ -305,6 +366,8 @@ def cmd_add(args):
     if not expires_at and args.ttl_hours and args.ttl_hours > 0:
         expires_at = (datetime.now().astimezone() + timedelta(hours=args.ttl_hours)).isoformat(timespec="seconds")
 
+    validate_target_chat(args.bot, args.target_chat or "", bool(getattr(args, "skip_chat_check", False)))
+
     targets = [t.strip() for t in (args.targets or "").split(",") if t.strip()]
     rule = {
         "id": args.id,
@@ -334,13 +397,21 @@ def cmd_add(args):
     payload = {"rule": rule, "autoStart": not args.no_autostart}
     if labels:
         payload["labels"] = labels
+    if getattr(args, "dry_run", False):
+        print(json.dumps({"ok": True, "dryRun": True, "action": "upsert", "payload": payload}, ensure_ascii=False, indent=2))
+        return
     res = call_plugin("bridge.upsertRule", payload)
     print(json.dumps(res, ensure_ascii=False, indent=2))
 
 
 def cmd_patch(args):
-    res = call_plugin("bridge.listRules")
-    rules = res.get("rules") if isinstance(res, dict) else []
+    if args.enable and args.disable:
+        print("--enable 与 --disable 不能同时使用", file=sys.stderr)
+        sys.exit(2)
+    if args.expires_at is not None and args.ttl_hours is not None:
+        print("--expires-at 与 --ttl-hours 不能同时使用", file=sys.stderr)
+        sys.exit(2)
+    rules = _all_rules()
     rule = next((item for item in rules if isinstance(item, dict) and item.get("id") == args.id), None)
     if rule is None:
         print(f"规则不存在：{args.id}（patch 仅修改已存在规则，新增请用 add）", file=sys.stderr)
@@ -359,13 +430,38 @@ def cmd_patch(args):
         rule_payload["targets"] = existing_targets
     if args.targets is not None and args.targets != "":
         rule_payload["targets"] = [t.strip() for t in args.targets.split(",") if t.strip()]
-    if args.ttl_hours is not None and args.ttl_hours > 0:
-        rule_payload["expiresAt"] = (datetime.now().astimezone() + timedelta(hours=args.ttl_hours)).isoformat(timespec="seconds")
+    if args.name:
+        rule_payload["name"] = args.name
+    if args.bot:
+        rule_payload["bot"] = args.bot
+    if args.target_chat:
+        rule_payload["targetChatId"] = args.target_chat
+    if args.enable:
+        rule_payload["enabled"] = True
+    if args.disable:
+        rule_payload["enabled"] = False
+    if args.expires_at is not None:
+        rule_payload["expiresAt"] = args.expires_at
+    if args.ttl_hours is not None:
+        if args.ttl_hours > 0:
+            rule_payload["expiresAt"] = (datetime.now().astimezone() + timedelta(hours=args.ttl_hours)).isoformat(timespec="seconds")
+        else:
+            # 显式 --ttl-hours 0 表示改为永久（清空到期时间）
+            rule_payload["expiresAt"] = ""
     if args.priority is not None:
         rule_payload["priority"] = args.priority
     if args.exclusive is not None:
         rule_payload["exclusive"] = args.exclusive
-    payload = {"rule": rule_payload, "autoStart": not args.no_autostart}
+
+    effective_bot = str(rule_payload.get("bot") or "")
+    effective_target_chat = str(rule_payload.get("targetChatId") or "")
+    validate_target_chat(effective_bot, effective_target_chat, bool(getattr(args, "skip_chat_check", False)))
+
+    auto_start = (not args.no_autostart) and bool(rule_payload.get("enabled", True))
+    payload = {"rule": rule_payload, "autoStart": auto_start}
+    if getattr(args, "dry_run", False):
+        print(json.dumps({"ok": True, "dryRun": True, "action": "patch", "payload": payload}, ensure_ascii=False, indent=2))
+        return
     out = call_plugin("bridge.upsertRule", payload)
     print(json.dumps(out, ensure_ascii=False, indent=2))
 
@@ -382,8 +478,15 @@ def main():
     parser = argparse.ArgumentParser(description="Manage Orca DingTalk real-time watch rules atomically.", parents=[common])
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    p_list = sub.add_parser("list", help="List all active/saved watch rules", parents=[common])
+    p_list = sub.add_parser("list", help="List active/saved watch rules (optionally filtered by bot / target chat)", parents=[common])
+    p_list.add_argument("--bot", default="", help="Only rules delivered to this Orca bot")
+    p_list.add_argument("--target-chat", default="", help="Only rules whose targetChatId equals this chat ID")
+    p_list.add_argument("--json", action="store_true", help="Emit JSON (default; accepted for CLI contract parity)")
     p_list.set_defaults(func=cmd_list)
+
+    p_get = sub.add_parser("get", help="Get one watch rule by ID as JSON (exits non-zero when missing)", parents=[common])
+    p_get.add_argument("--id", required=True, help="Existing rule ID")
+    p_get.set_defaults(func=cmd_get)
 
     p_add = sub.add_parser("add", help="Upsert a watch rule (hot reload, no restart)", parents=[common])
     p_add.add_argument("--id", required=True, help="Rule ID (alphanumeric/_/-, <=64 chars)")
@@ -404,21 +507,32 @@ def main():
     p_add.add_argument("--disabled", action="store_true", help="Create rule disabled")
     p_add.add_argument("--priority", type=int, default=0, help="Rule priority for exclusive winner selection (default: 0)")
     p_add.add_argument("--exclusive", dest="exclusive", action="store_true", default=False, help="Exclusive mode: highest-priority exclusive match wins and skips other matched rules (default: false)")
-    p_add.add_argument("--no-exclusive", dest="exclusive", action="store_false", help="Explicitly disable exclusive mode")
+    p_add.add_argument("--no-exclusive", dest="exclusive", action="store_false", help="Disable exclusive mode explicitly")
     p_add.add_argument("--no-autostart", action="store_true", help="Do not auto-start listener if stopped")
+    p_add.add_argument("--dry-run", action="store_true", help="Print the payload without writing to the plugin")
+    p_add.add_argument("--skip-chat-check", action="store_true", help="Bypass local bot/target-chat ownership precheck (escape hatch only)")
     p_add.set_defaults(func=cmd_add)
 
     p_patch = sub.add_parser("patch", help="Partially update an existing rule without wiping unspecified fields (safe for scope merge)", parents=[common])
     p_patch.add_argument("--id", required=True, help="Existing rule ID to patch in place")
+    p_patch.add_argument("--name", default="", help="New human-readable rule name")
+    p_patch.add_argument("--bot", default="", help="New target Orca bot name")
+    p_patch.add_argument("--target-chat", default="", help="New target Orca chat ID (must belong to the rule's bot)")
     p_patch.add_argument("--pattern", default="", help="New trigger regex/pattern (keeps old pattern when omitted)")
     p_patch.add_argument("--match-mode", default="", choices=["", "contains", "prefix", "regex"], help="Optional new match mode")
     p_patch.add_argument("--append-targets", default="", help="Comma-separated targets to append to existing targets (deduped, never wipes existing)")
     p_patch.add_argument("--targets", default=None, help="Full replacement targets (explicit overwrite only)")
-    p_patch.add_argument("--ttl-hours", type=float, default=None, help="Optional new TTL in hours from now")
+    p_patch.add_argument("--ttl-hours", type=float, default=None, help="New TTL in hours from now (0 = no expiry)")
+    p_patch.add_argument("--expires-at", default=None, help="Explicit ISO-8601 expiry timestamp (empty string clears expiry)")
+    enable_group = p_patch.add_mutually_exclusive_group()
+    enable_group.add_argument("--enable", action="store_true", help="Enable the rule")
+    enable_group.add_argument("--disable", action="store_true", help="Disable the rule")
     p_patch.add_argument("--priority", type=int, default=None, help="Optional new priority (keeps existing when omitted)")
     p_patch.add_argument("--exclusive", dest="exclusive", action="store_true", default=None, help="Turn exclusive mode on (keeps existing when omitted)")
     p_patch.add_argument("--no-exclusive", dest="exclusive", action="store_false", help="Turn exclusive mode off (keeps existing when omitted)")
     p_patch.add_argument("--no-autostart", action="store_true", help="Do not auto-start listener if stopped")
+    p_patch.add_argument("--dry-run", action="store_true", help="Print the payload without writing to the plugin")
+    p_patch.add_argument("--skip-chat-check", action="store_true", help="Bypass local bot/target-chat ownership precheck (escape hatch only)")
     p_patch.set_defaults(func=cmd_patch)
 
     p_rm = sub.add_parser("remove", help="Remove a watch rule and reclaim unused listener scope", parents=[common])

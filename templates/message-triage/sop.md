@@ -16,13 +16,14 @@
   - **① 首选：只改档案语义放行口径（0 底层规则变更）**：只要现有底层规则已经能收到目标消息（如规则 `prefix` 为 `.+` 全放行，或目标发送人/主题已在现有 `targets`/`allowedSenders`/`prefix` 覆盖内），**只在 `./specs/<track>.md` 放行/吞噪口径里补一条**（如「重点放行：<某人>在本群关于 <主题> 的回复」），按新口径做二分类即可，**不执行任何 `watch.py` 写操作**。绝大多数「临时盯某人一句回复 / 加关注主题」在这一层闭环。
   - **② 次选：底层规则覆盖面或优先级不够时用 `watch.py patch` 局部改**：当现有规则 `prefix` 正则太窄漏掉目标消息（且目标发送人已被规则 `allowedSenders` 允许或不限发送人）、需追加本轨道新群 `targets`、续 TTL，或需微调已有规则的胜出优先级/独占时，用 `watch.py patch --id '<规则ID>'` 配 `--pattern` / `--append-targets` / `--ttl-hours` / `--priority` / `--exclusive`（或 `--no-exclusive`）原地修改（自动保留 `targets`/`targetChatId`/`excludePatterns`/`allowedSenders` 等未传字段）。**严禁用 `watch.py add` 传部分参数更新已有规则**（`add` 为全量 upsert，会把未传字段冲成默认值）。注意 `patch` 不支持改 `allowedSenders`（限定发送人需走 ③ 专项规则）。
   - **③ 慎建同群新底层规则（需先核对胜出优先级，防互相抢占）**：确需为「只放行特定人」（底层 `allowedSenders` 筛选）等场景建独立底层规则前，先 `watch.py list` 查看同群现有规则的 `priority` 与 `exclusive`——同群范围重叠时只有胜出规则会投递。能走 ① 档案语义解决的仍优先走 ①；确需新建时用 `--senders` 限定人，并显式配好优先级（如 `--priority 20 --exclusive`，先确认高于需要压过的通用规则且不挤掉通用规则原有放行），执行 `watch.py add ... --senders '<openId>' --priority 20 --exclusive --bot '消息分诊官' --target-chat '<currentTriageChat>'`（`--target-chat` 必须是 `currentTriageChat`），**并立即把新规则 ID 追加进 `./specs/<track>.md` 元数据 `dingtalkRules` 数组**（否则 `rotate.py` 换壳与退订会漏掉它）。
-  - **WOS 底层规则确需调整（仅当本机已安装 WOS 监听插件与 `wos-watch` Skill 时；未安装忽略本条）**：同样优先走 ① 改档案口径；确需改 WOS 过滤参数时，`wos-watch.py` 无 `patch`，先 `wos-watch.py get --id '<规则ID>'` 读出完整现有配置，仅在完整参数基础上改目标项再 `add`（防漏传 `--quiet-start`/`--event`/`--assignee` 等被默认值重置），`--target-chat` 保持 `currentTriageChat`；新建规则 ID 同步回写档案 `wosRules`。
+  - **WOS 底层规则确需调整（仅当本机已安装 WOS 监听插件与 `wos-watch` Skill 时；未安装忽略本条）**：同样优先走 ① 改档案口径；确需改 WOS 过滤参数时，先 `wos-watch.py get --id '<规则ID>'` 读出完整现有配置，再用 `wos-watch.py patch --id '<规则ID>'` 局部修改（支持 `--target-chat` 等字段，未传字段保留；规则不存在会报错）；确需 `add` 时只在完整参数基础上改目标项（防漏传 `--quiet-start`/`--event`/`--assignee` 等被默认值重置），`--target-chat` 保持 `currentTriageChat`；新建规则 ID 同步回写档案 `wosRules`。
 - **固定模板纯噪音下沉插件 0-token 层（严进但有效）**：
   - **触发门槛**（满足任一才下沉）：① 同一固定模板的纯噪音在当前轨道累计出现 **≥2 次**且均确定 `NO_REPLY`（如机器播报、固定格式纯告知）；② 所有者明确点名屏蔽某类固定播报。单次偶发聊天或普通人工口语**绝不注册**。
   - **构造门槛**：从真实原文提取 **≥3 个固定结构片段**用 `[\s\S]{0,N}` 串联（多特征 AND，总长 ≥16 字），严禁只用人名或单一短关键词（如 `文档`/`权限`/单一版本号）；部署/构建类正则必须锁定 `成功`/`完成` 等正向结果词，严禁拦截含 `失败/异常/报错/回滚/超时` 的消息；乱码仅在「高密度不可读乱码块 + 无业务单号/缺陷号 + 未 `@所有者本人`」时才屏蔽。
   - **执行与透明留痕**：调用 `python3 ~/.agents/skills/dingtalk-watch/scripts/watch.py exclude add --id <ruleId> --pattern '<多特征正则>'` 热生效，将已下沉条目记入 `./specs/<track>.md` 的「已下沉插件屏蔽」区，并给对应项目目标 Chat 发 1 行极简提示（说明已下沉的噪音模板，以及误拦可用 `watch.py filtered` / `replay` 找回）。
-- **换壳续接**（标题含 `换壳续接：`）：接管上下文档案即可，仅回复 `已接管 <track>`（若需更新 `currentTriageChat` 则同步回写档案）。
-- **换壳巡检任务**（由定时自动化唤醒）：仅执行 `python3 skills/rotate-triage/rotate.py` 将达标轨道切到新壳，完成后输出 `NO_REPLY`。
+- **换壳续接**（消息正文首行为 `换壳续接：<track>`，非标题匹配）：接管上下文档案即可，仅回复 `已接管 <track>`；新壳已由 `rotate.py` 原子回写 `currentTriageChat`/`previousChats`/`lastRotatedAt`，无需再手改档案。
+- **项目 Bot 换壳（`targetChat` 变更）**：收到项目 Bot 的换壳通知（写明 `track` 与旧/新 Chat ID）后，直接执行 `python3 skills/rotate-triage/switch-target.py --track <track> --to-chat <新ChatID> --dry-run` 先看报告，再正式执行同一命令去掉 `--dry-run`；**绝不修改分诊官名下监听规则的 `targetChat`/`targetChatId`，也不手改档案 `targetChat`**（监听规则始终只投 `currentTriageChat`，只切档案 `targetChat`）。脚本退出非 0（如规则目标漂移阻断）时先人工排查并如实告知项目 Bot；成功后把结构化回执（`targetChat` 已切、规则仍指向 `currentTriageChat`、待迁移的直连规则/Automations 清单）回执给对方。
+- **换壳巡检任务**（由定时自动化唤醒）：仅执行 `python3 skills/rotate-triage/rotate.py` 将达标且空闲的轨道切到新壳（脚本自做忙碌守卫、规则原位 patch+回读核验、旧壳归档关闭与 spec 原子回写；退出码 0=已换壳/有到期空闲，1=无到期或全忙，2=运行错误），完成后输出 `NO_REPLY`。
 - **退订/收尾**：调用 `watch.py remove`（及已安装时的 `wos-watch.py remove`）回收对应规则，在 `./specs/<track>.md` 中把 `"status"` 改为 `"closed"` 并简短确认。
 
 
@@ -33,4 +34,4 @@
 
 ## 4. 定期换壳自动化（可选，推荐）
 - 由 Orca 定时自动化触发（示例：工作日避开业务静默时段，如每天 `09:10`），`--once` 或周期触发，prompt 让本 Bot 跑 `rotate.py`。
-- `rotate.py` 支持 `--check-only` 预检（有达标轨道退出码 0，无则退出码 1；配合自动化 `precheck` 可在无需换壳时 0-token 跳过，不唤醒模型）。默认阈值：≥200 轮对话或 ≥7 天未换壳（可用 `--max-turns` / `--max-days` 覆盖）。
+- `rotate.py` 支持 `--check-only` 预检（有达标且空闲轨道退出码 0，无则退出码 1；配合自动化 `precheck` 可在无需换壳时 0-token 跳过，不唤醒模型；运行错误退出码 2 不会被误判为跳过）。默认阈值：≥200 轮对话或 ≥7 天未换壳（可用 `--max-turns` / `--max-days` 覆盖）。
