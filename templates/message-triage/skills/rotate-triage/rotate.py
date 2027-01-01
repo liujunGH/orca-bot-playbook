@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""按使用量/壳龄轮换 消息分诊官 的专有分诊 Chat（对齐发布官方案 A，--precheck 0-token 自动换壳）。
+"""按使用量/壳龄轮换 消息分诊官 的专有分诊 Chat（对齐发布官方案 A，--check-only 0-token 自动换壳）。
 
 轨道档案位于分诊官 Bot 目录下 `specs/<track>.md`（可用 TRIAGE_BOT_HOME / TRIAGE_SPECS_DIR 覆盖），顶部为 ```json ... ``` 元数据块：
   {
@@ -28,16 +28,24 @@
    （`wos-watch.py patch --id <id> --target-chat <newChat>`，原位更新不删不重建），逐条回读核验 target 等于新 Chat；
    任一失败则全量回滚已重绑规则到旧 Chat 并中止（退出码 2，spec 不动）。
 3. 原子写回 spec（重读最新 spec，仅替换头部 JSON 元数据块：更新 currentTriageChat、previousChats、lastRotatedAt）
-   并回读校验——此时规则、spec、新壳三方一致，消除「规则已切新壳、spec 仍写旧壳」的脑裂。
-4. 旧壳收尾：best-effort 改名 `<标题>（归档 YYYYMMDD）`（失败只记 warning，不回滚），随后尝试
+   并回读校验；写入或回读失败时自动把已重绑规则回滚回旧 Chat（若新壳已落盘则一并还原 spec）并退出 2——
+   此时规则、spec、新壳三方一致，消除「规则已切新壳、spec 仍写旧壳」的脑裂。
+4. 旧壳收尾：best-effort 改名 `<标准标题>（归档 YYYYMMDD）`（标准标题去掉归档后缀与历史遗留「换壳续接：」前缀，
+   失败只记 warning，不回滚），随后尝试
    `orca bot chats close <old> --bot 消息分诊官` 并复查 closed==true；若被 Orca 拒绝（如历史 Run / 未答复
    open_bot_requests）或关闭失败，**不回退改名、不回滚规则、不回滚 spec**，记录 warnings
    （oldChatClosed=false、closeStatus=refused|failed、closeReason）并正常返回退出码 0。
+
+并发保护：运行期对 .rotate.lock 加非阻塞文件锁（fcntl.flock），已有实例在跑时直接报错退出 2。
 
 退出码：0=换壳成功（含旧壳 close 被拒的优雅降级）/ --check-only 有到期且空闲；1=无到期或全部忙碌；2=运行错误。
 """
 
 import argparse
+try:
+    import fcntl
+except ImportError:  # Windows 无 fcntl：退化为不加锁（由忙碌守卫与单实例定时任务兜底）
+    fcntl = None
 import json
 import math
 import os
@@ -132,6 +140,7 @@ ORCA_BIN = orca_bin()
 WATCH_PY = skill_script("DINGTALK_WATCH_SCRIPT", "dingtalk-watch", "watch.py")
 WOS_WATCH_PY = skill_script("WOS_WATCH_SCRIPT", "wos-watch", "wos-watch.py")
 PYTHON_BIN = os.environ.get("PYTHON", sys.executable)
+LOCK_PATH = Path(__file__).resolve().parent / ".rotate.lock"
 
 DEFAULT_MAX_TURNS = 200
 DEFAULT_MAX_DAYS = 7.0
@@ -143,6 +152,7 @@ JSON_BLOCK_RE = re.compile(r"```json\s*(\{.*?\})\s*```", re.DOTALL)
 ARCHIVE_MARK = "归档"
 ARCHIVE_SUFFIX_RE = re.compile(r"[（(]\s*归档[^）)]*[）)]\s*$")
 HANDOFF_MARK_PREFIX = "换壳续接："
+LEGACY_TITLE_PREFIX_RE = re.compile(r"^\s*换壳续接\s*[:：]\s*")
 
 
 class RotationError(RuntimeError):
@@ -198,9 +208,25 @@ def strip_archive_suffix(title: str) -> str:
     return ARCHIVE_SUFFIX_RE.sub("", str(title or "")).strip()
 
 
+def standard_title(title: str) -> str:
+    """去掉归档后缀与历史遗留的「换壳续接：」前缀，避免新壳与归档标题叠前缀。"""
+    cleaned = strip_archive_suffix(title)
+    while True:
+        stripped = LEGACY_TITLE_PREFIX_RE.sub("", cleaned, count=1).strip()
+        if stripped == cleaned:
+            return cleaned
+        cleaned = stripped
+
+
 def send_rotation_handoff(track: str, subject: str, spec_text: str):
-    """以标准标题作 --subject 新建壳；正文首行 `换壳续接：<track>` + 轨道档案全文。"""
-    body = f"{HANDOFF_MARK_PREFIX}{track}\n\n{spec_text}"
+    """以标准标题作 --subject 新建壳；正文首行 `换壳续接：<track>` + 接管强提醒 + 轨道档案全文。"""
+    checklist = (
+        "【接管纪律（后续每轮生效）】\n"
+        "- 本轮仅回复 `已接管 " + track + "`，不触发业务转发；\n"
+        "- 后续收到监听推送：放行首选 `python3 skills/rotate-triage/route-send.py --track " + track + " ...`（禁手敲 `--chat`），发完同步更新 `./specs/" + track + ".md`「近期已转发」（仅留最近 10 条），回合末尾一律输出 `NO_REPLY`（勿输出可见中文小结）；\n"
+        "- 严禁对监听插件推送调用 `orchestration reply`。"
+    )
+    body = f"{HANDOFF_MARK_PREFIX}{track}\n\n{checklist}\n\n{spec_text}"
     fd, tmp_path = tempfile.mkstemp(prefix=f"rotate-triage-{track}-", suffix=".md")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
@@ -433,6 +459,17 @@ def wait_for_new_chat_settled(new_chat_id: str, not_before_ms: int, args):
     raise RotationError(f"等待新壳 {new_chat_id} settled 超时（lastTurn={last_state}），中止换壳，旧壳与 spec 未改动")
 
 
+def _rollback_rules(rebound, target_chat: str):
+    """best-effort 把已重绑规则 patch 回 target_chat，返回失败明细列表。"""
+    rollback_errors = []
+    for kind, rid in reversed(rebound):
+        try:
+            (patch_dingtalk_rule if kind == "dingtalk" else patch_wos_rule)(rid, target_chat)
+        except Exception as rollback_exc:
+            rollback_errors.append(f"{kind}:{rid}: {rollback_exc}")
+    return rollback_errors
+
+
 def _rebind_all_rules(dt_ids, wos_ids, new_chat: str, old_chat: str):
     """逐条 patch + 回读校验；任一失败则 best-effort 回滚所有已重绑规则到旧 chat 并抛错。"""
     rebound = []
@@ -446,14 +483,38 @@ def _rebind_all_rules(dt_ids, wos_ids, new_chat: str, old_chat: str):
             rebound.append(("wos", rid))
             verify_wos_rule(rid, new_chat)
     except RotationError as exc:
-        rollback_errors = []
-        for kind, rid in reversed(rebound):
-            try:
-                (patch_dingtalk_rule if kind == "dingtalk" else patch_wos_rule)(rid, old_chat)
-            except Exception as rollback_exc:
-                rollback_errors.append(f"{kind}:{rid}: {rollback_exc}")
+        rollback_errors = _rollback_rules(rebound, old_chat)
         detail = f"；回滚失败: {'; '.join(rollback_errors)}" if rollback_errors else "；已回滚已重绑规则到旧 Chat"
         raise RotationError(f"规则重绑失败中止（新壳未启用）: {exc}{detail}") from exc
+
+
+def _restore_spec_after_failed_write(spec_path: Path, old_chat: str, new_chat: str, prev_rotated_at):
+    """写 spec 报错但落盘已切到新壳时，best-effort 还原 currentTriageChat/previousChats/lastRotatedAt。"""
+    try:
+        meta, _text, _span = parse_spec(spec_path)
+    except Exception as exc:
+        return f"spec 回读失败无法确认是否需要还原: {exc}"
+    if meta.get("currentTriageChat") != new_chat:
+        return None
+
+    def _revert(latest_meta):
+        latest_meta["currentTriageChat"] = old_chat
+        prev = [p for p in (latest_meta.get("previousChats") or []) if p != old_chat]
+        if prev:
+            latest_meta["previousChats"] = prev
+        else:
+            latest_meta.pop("previousChats", None)
+        if prev_rotated_at is None:
+            latest_meta.pop("lastRotatedAt", None)
+        else:
+            latest_meta["lastRotatedAt"] = prev_rotated_at
+        return latest_meta
+
+    try:
+        write_spec_meta_atomic(spec_path, _revert)
+    except Exception as exc:
+        return f"spec 还原失败: {exc}"
+    return None
 
 
 def classify_close_failure(error_text: str) -> str:
@@ -470,7 +531,7 @@ def rotate_track(spec_path: Path, meta: dict, track: str, old_chat: dict, chats,
     -> 旧壳归档改名 + best-effort close（被拒/失败保留归档改名与已切通的新壳/规则/spec，记 warnings 正常退出 0）。
     """
     old_id = old_chat["id"]
-    old_title = strip_archive_suffix(str(old_chat.get("title") or meta.get("title") or ""))
+    old_title = standard_title(str(old_chat.get("title") or meta.get("title") or ""))
     if not old_title:
         raise RotationError(f"轨道 {track} 旧壳缺少标准标题，无法创建同标题新壳")
     if ARCHIVE_MARK in old_title:
@@ -498,8 +559,9 @@ def rotate_track(spec_path: Path, meta: dict, track: str, old_chat: dict, chats,
     wos_ids = [rid for rid in (meta.get("wosRules") or []) if isinstance(rid, str) and rid]
     _rebind_all_rules(dt_ids, wos_ids, new_chat_id, old_id)
 
-    # ③ 原子写回 spec 并回读校验：此时规则、spec、新壳三方一致
+    # ③ 原子写回 spec 并回读校验：此时规则、spec、新壳三方一致；写入或回读失败则回滚规则到旧壳并中止
     now_iso = datetime.now().astimezone().isoformat(timespec="seconds")
+    prev_rotated_at = meta.get("lastRotatedAt")
 
     def _mutate(latest_meta):
         latest_meta["currentTriageChat"] = new_chat_id
@@ -509,11 +571,20 @@ def rotate_track(spec_path: Path, meta: dict, track: str, old_chat: dict, chats,
         latest_meta["lastRotatedAt"] = now_iso
         return latest_meta
 
-    write_spec_meta_atomic(spec_path, _mutate)
-    _, verify_text, _ = parse_spec(spec_path)
-    verify_meta = json.loads(JSON_BLOCK_RE.search(verify_text).group(1))
-    if verify_meta.get("currentTriageChat") != new_chat_id:
-        raise RotationError(f"spec 回读校验失败：currentTriageChat={verify_meta.get('currentTriageChat')!r}，期望 {new_chat_id}")
+    rebound = [("dingtalk", rid) for rid in dt_ids] + [("wos", rid) for rid in wos_ids]
+    try:
+        write_spec_meta_atomic(spec_path, _mutate)
+        _, verify_text, _ = parse_spec(spec_path)
+        verify_meta = json.loads(JSON_BLOCK_RE.search(verify_text).group(1))
+        if verify_meta.get("currentTriageChat") != new_chat_id:
+            raise RotationError(f"spec 回读校验失败：currentTriageChat={verify_meta.get('currentTriageChat')!r}，期望 {new_chat_id}")
+    except Exception as exc:
+        rollback_errors = _rollback_rules(rebound, old_id)
+        restore_error = _restore_spec_after_failed_write(spec_path, old_id, new_chat_id, prev_rotated_at)
+        if restore_error:
+            rollback_errors.append(f"spec: {restore_error}")
+        detail = f"；回滚失败: {'; '.join(rollback_errors)}" if rollback_errors else "；已回滚已重绑规则到旧 Chat，spec 保持旧壳"
+        raise RotationError(f"spec 写入/回读校验失败中止（新壳未启用）: {exc}{detail}") from exc
 
     # ④ 旧壳收尾：归档改名（best-effort）+ close（被拒/失败优雅降级，不回滚）
     warnings = []
@@ -740,9 +811,38 @@ def run(args):
     return 0
 
 
+def acquire_rotation_lock():
+    """非阻塞文件锁：防止定时与人工并发运行重入；不删除锁文件避免 unlink 竞态。"""
+    if fcntl is None:
+        return None
+    LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(LOCK_PATH), os.O_CREAT | os.O_RDWR, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        os.close(fd)
+        raise RotationError(f"已有另一个 rotate.py 实例在运行（锁文件 {LOCK_PATH} 被占用），本次退出: {exc}") from exc
+    return fd
+
+
+def release_rotation_lock(fd):
+    if fd is None:
+        return
+    try:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    except OSError:
+        pass
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+
+
 def main(argv=None):
     args = build_parser().parse_args(argv)
+    lock_fd = None
     try:
+        lock_fd = acquire_rotation_lock()
         return run(args)
     except RotationError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
@@ -750,6 +850,9 @@ def main(argv=None):
     except Exception as exc:
         print(f"ERROR: {type(exc).__name__}: {exc}", file=sys.stderr)
         return 2
+    finally:
+        if lock_fd is not None:
+            release_rotation_lock(lock_fd)
 
 
 if __name__ == "__main__":

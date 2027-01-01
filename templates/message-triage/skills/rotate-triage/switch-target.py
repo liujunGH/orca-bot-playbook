@@ -13,7 +13,8 @@
   switch-target.py --target-bot <bot> --from-chat <oldChatId> --to-chat <newChatId> [--dry-run] [--json]
 
 执行内容：
-1. 校验 --to-chat 确实属于目标 Bot 且未关闭（`orca bot chats --bot <bot> --all --json`）。
+1. 校验目标轨道 status == active（非 active 默认拒绝并提示 mergedIntoTrack，`--allow-closed` 可覆写）；
+   校验 --to-chat 确实属于目标 Bot 且未关闭（`orca bot chats --bot <bot> --all --json`）。
 2. 按 --track 或 --target-bot + --from-chat 定位受影响轨道 spec（可多轨道）。
 3. 巡检并输出：关联钉钉/WOS 规则当前指向（硬断言必须指向 `currentTriageChat`，漂移即告警并阻断写入）；
    同群其他轨道重叠/高优 exclusive 提示；项目 Bot 名下绑定旧 Chat 的直连钉钉/WOS 规则与 Orca Automations 清单。
@@ -405,6 +406,7 @@ def build_parser():
     parser.add_argument("--from-chat", default="", help="旧项目 Bot Chat ID（按 targetBot + targetChat==from-chat 反查轨道）")
     parser.add_argument("--to-chat", required=True, help="新的项目 Bot Chat ID（必须属于 targetBot 且未关闭）")
     parser.add_argument("--dry-run", action="store_true", help="只输出检查报告，不写盘")
+    parser.add_argument("--allow-closed", action="store_true", help="允许切换 status != active 的轨道（默认拒绝）")
     parser.add_argument("--json", action="store_true", help="输出 JSON（默认即 JSON，保留参数兼容）")
     return parser
 
@@ -432,6 +434,24 @@ def run(args):
         )
         return 1
 
+    closed_tracks = [
+        {
+            "track": s["track"],
+            "status": s["meta"].get("status"),
+            "mergedIntoTrack": s["meta"].get("mergedIntoTrack"),
+        }
+        for s in selected
+        if s["meta"].get("status") != "active"
+    ]
+    if closed_tracks and not args.allow_closed:
+        detail = "；".join(
+            f"{c['track']}(status={c['status']}"
+            + (f", 已并入 {c['mergedIntoTrack']}" if c["mergedIntoTrack"] else "")
+            + ")"
+            for c in closed_tracks
+        )
+        raise SwitchError(f"目标轨道非 active，默认拒绝切换：{detail}；如确需切换请加 --allow-closed")
+
     target_bots = {str(s["meta"].get("targetBot") or "") for s in selected}
     if len(target_bots) != 1 or "" in target_bots:
         raise SwitchError(f"受影响轨道的 targetBot 不一致或缺失：{sorted(target_bots)}")
@@ -456,6 +476,11 @@ def run(args):
         "toChat": args.to_chat,
         **report,
     }
+    if closed_tracks:
+        result["closedTracks"] = closed_tracks
+        result["warnings"] = [
+            "已按 --allow-closed 切换非 active 轨道：" + "、".join(c["track"] for c in closed_tracks)
+        ]
     if blocking:
         result["note"] = "存在阻断级告警（规则目标漂移），未写入任何 spec"
         print(json.dumps(result, ensure_ascii=False, indent=2))

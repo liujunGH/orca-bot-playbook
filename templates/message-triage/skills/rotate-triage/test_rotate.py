@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""rotate.py 与 switch-target.py 离线单元/mock 测试：不触碰真实分诊官 specs 与真实 Orca 状态。"""
+"""rotate.py / switch-target.py / route-send.py 离线单元/mock 测试：不触碰真实分诊官 specs 与真实 Orca 状态。"""
 
 import contextlib
 import copy
+import fcntl
 import importlib.util
 import io
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -27,7 +29,9 @@ def _load(name, filename):
 
 rotate = _load("rotate_triage", "rotate.py")
 switch_target = _load("switch_target", "switch-target.py")
+route_send = _load("route_send", "route-send.py")
 REAL_SEND_HANDOFF = rotate.send_rotation_handoff
+REAL_ROUTE_SEND_MESSAGE = route_send.send_message
 
 FAR_FUTURE_MS = 4_102_444_800_000  # 2100-01-01
 ARCHIVE_TEXT = "归档"
@@ -60,6 +64,7 @@ class RotateTestBase(unittest.TestCase):
         self.specs_dir = Path(self._tmp.name) / "specs"
         self.specs_dir.mkdir()
         self._patch(rotate, "SPECS_DIR", self.specs_dir)
+        self._patch(rotate, "LOCK_PATH", Path(self._tmp.name) / ".rotate.lock")
         self._patch(rotate, "sleep", lambda seconds: None)
         self.list_chats = self._patch(rotate, "list_bot_chats", return_value=[])
         self.open_items = self._patch(rotate, "list_open_items", return_value=[])
@@ -451,11 +456,142 @@ class RotateFlowTests(RotateTestBase):
         self.assertEqual(rotate.strip_archive_suffix("X 分诊(归档)"), "X 分诊")
         self.assertEqual(rotate.strip_archive_suffix("X 分诊"), "X 分诊")
 
+    def test_standard_title_strips_legacy_handoff_prefix(self):
+        self.assertEqual(rotate.standard_title("换壳续接：order-v1-uat"), "order-v1-uat")
+        self.assertEqual(rotate.standard_title("换壳续接：order-v1-uat（归档 20270101）"), "order-v1-uat")
+        self.assertEqual(rotate.standard_title("换壳续接: order-v1-uat"), "order-v1-uat")
+        self.assertEqual(rotate.standard_title("order交付: APS-V1.0.2 分诊（归档 20261225）"), "order交付: APS-V1.0.2 分诊")
+
+    def test_legacy_handoff_prefix_title_is_cleaned_for_new_shell(self):
+        self.write_spec(rotated_days_ago=1.0)
+        self._setup_state(old_title="换壳续接：order-v1-uat（归档 20270101）")
+        self.verify_dt.return_value = "triage-new"
+        self.verify_wos.return_value = "triage-new"
+
+        code, stdout, err = self.run_main("--force")
+        self.assertEqual(code, 0, err)
+        rotated = self.parse_stdout(stdout)["rotated"][0]
+        self.assertEqual(rotated["oldTitle"], "order-v1-uat")
+        self.assertEqual(self.state["subject"], "order-v1-uat")
+        self.assertTrue(rotated["archivedTitle"].startswith("order-v1-uat（归档 "))
+        self.assertNotIn("换壳续接", rotated["archivedTitle"])
+
+    def test_docstring_references_check_only_not_precheck_flag(self):
+        doc = rotate.__doc__ or ""
+        self.assertNotIn("--precheck", doc)
+        self.assertIn("--check-only", doc)
+
+    def test_spec_write_failure_rolls_back_rules_and_exits_2(self):
+        path, original = self.write_spec(rotated_days_ago=1.0)
+        self._setup_state()
+        self.verify_dt.return_value = "triage-new"
+        self.verify_wos.return_value = "triage-new"
+        with mock.patch.object(rotate, "write_spec_meta_atomic", side_effect=OSError("disk full")):
+            code, stdout, err = self.run_main("--force")
+
+        self.assertEqual(code, 2)
+        self.assertIn("ERROR:", err)
+        self.assertIn("disk full", err)
+        data = self.parse_stdout(stdout)
+        self.assertEqual(data["rotated"], [])
+        self.assertEqual(data["failed"][0]["track"], "order-v1-uat")
+        self.assertEqual(path.read_text(encoding="utf-8"), original)
+        self.assertEqual(
+            self.patch_dt.call_args_list,
+            [mock.call("rule_dt_1", "triage-new"), mock.call("rule_dt_1", "triage-old")],
+        )
+        self.assertEqual(
+            self.patch_wos.call_args_list,
+            [mock.call("rule_wos_1", "triage-new"), mock.call("rule_wos_1", "triage-old")],
+        )
+        self.rename.assert_not_called()
+        self.close.assert_not_called()
+
+    def test_spec_readback_mismatch_rolls_back_rules(self):
+        path, original = self.write_spec(rotated_days_ago=1.0)
+        self._setup_state()
+        self.verify_dt.return_value = "triage-new"
+        self.verify_wos.return_value = "triage-new"
+        with mock.patch.object(rotate, "write_spec_meta_atomic", return_value={}):
+            code, stdout, err = self.run_main("--force")
+
+        self.assertEqual(code, 2)
+        self.assertIn("spec 回读校验失败", err)
+        self.assertEqual(path.read_text(encoding="utf-8"), original)
+        self.assertEqual(
+            self.patch_dt.call_args_list,
+            [mock.call("rule_dt_1", "triage-new"), mock.call("rule_dt_1", "triage-old")],
+        )
+        self.assertEqual(
+            self.patch_wos.call_args_list,
+            [mock.call("rule_wos_1", "triage-new"), mock.call("rule_wos_1", "triage-old")],
+        )
+        self.rename.assert_not_called()
+        self.close.assert_not_called()
+
+    def test_spec_write_landed_then_error_restores_spec_and_rolls_back(self):
+        path, original = self.write_spec(rotated_days_ago=1.0)
+        original_meta, _text, _span = rotate.parse_spec(path)
+        self._setup_state()
+        self.verify_dt.return_value = "triage-new"
+        self.verify_wos.return_value = "triage-new"
+        real_write = rotate.write_spec_meta_atomic
+        calls = {"n": 0}
+
+        def _write_then_fail(p, mutate):
+            real_write(p, mutate)
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise OSError("fsync ack lost")
+
+        with mock.patch.object(rotate, "write_spec_meta_atomic", side_effect=_write_then_fail):
+            code, _stdout, err = self.run_main("--force")
+
+        self.assertEqual(code, 2)
+        self.assertIn("ERROR:", err)
+        meta, _text, _span = rotate.parse_spec(path)
+        self.assertEqual(meta["currentTriageChat"], "triage-old")
+        self.assertNotIn("previousChats", meta)
+        self.assertEqual(meta["lastRotatedAt"], original_meta["lastRotatedAt"])
+        self.assertEqual(
+            self.patch_dt.call_args_list,
+            [mock.call("rule_dt_1", "triage-new"), mock.call("rule_dt_1", "triage-old")],
+        )
+        self.assertEqual(
+            self.patch_wos.call_args_list,
+            [mock.call("rule_wos_1", "triage-new"), mock.call("rule_wos_1", "triage-old")],
+        )
+        self.rename.assert_not_called()
+        self.close.assert_not_called()
+
     def test_malformed_spec_returns_2(self):
         (self.specs_dir / "broken.md").write_text("no json block\n", encoding="utf-8")
         code, _stdout, err = self.run_main("--check-only")
         self.assertEqual(code, 2)
         self.assertIn("ERROR:", err)
+
+
+class RotateLockTests(RotateTestBase):
+    def test_concurrent_run_is_rejected_by_file_lock(self):
+        self.write_spec(rotated_days_ago=1.0)
+        self.list_chats.return_value = [make_chat("triage-old", "order交付: APS-V1.0.2 分诊")]
+        fd = os.open(str(rotate.LOCK_PATH), os.O_CREAT | os.O_RDWR, 0o644)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            code, stdout, err = self.run_main("--force")
+            self.assertEqual(code, 2)
+            self.assertIn("ERROR:", err)
+            self.assertIn("rotate.py", err)
+            self.assertEqual(stdout, "")
+            self.send.assert_not_called()
+            self.list_chats.assert_not_called()
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            os.close(fd)
+
+        # 释放锁后可正常执行
+        code2, _stdout2, err2 = self.run_main("--check-only")
+        self.assertEqual(code2, 1, err2)
 
 
 class SwitchTargetTests(unittest.TestCase):
@@ -507,10 +643,11 @@ class SwitchTargetTests(unittest.TestCase):
         return started
 
     def write_spec(self, track="order-v1-uat", *, target_bot="order交付", target_chat="order-old", current="triage-1",
-                   dt_rules=None, wos_rules=None, body="## 放行口径\n\n- 不变\n", previous_targets=None):
+                   dt_rules=None, wos_rules=None, body="## 放行口径\n\n- 不变\n", previous_targets=None,
+                   status="active", merged_into=None):
         meta = {
             "track": track,
-            "status": "active",
+            "status": status,
             "targetBot": target_bot,
             "targetChat": target_chat,
             "currentTriageChat": current,
@@ -521,6 +658,8 @@ class SwitchTargetTests(unittest.TestCase):
         }
         if previous_targets is not None:
             meta["previousTargetChats"] = list(previous_targets)
+        if merged_into:
+            meta["mergedIntoTrack"] = merged_into
         text = "```json\n" + json.dumps(meta, ensure_ascii=False, indent=2) + "\n```\n\n" + body
         path = self.specs_dir / f"{track}.md"
         path.write_text(text, encoding="utf-8")
@@ -656,6 +795,256 @@ class SwitchTargetTests(unittest.TestCase):
         self.assertEqual([a["kind"] for a in alerts], ["rule_missing"])
         self.assertFalse(alerts[0]["blocking"])
         self.assertEqual(switch_target.parse_spec(path)[0]["targetChat"], "order-new")
+
+    def test_closed_track_rejected_by_default_and_allow_closed_overrides(self):
+        path, original = self.write_spec("order-v103-uat", status="closed", merged_into="order-v1-uat")
+        code, _out, err = self.run_main("--track", "order-v103-uat", "--to-chat", "order-new")
+        self.assertEqual(code, 2)
+        self.assertIn("ERROR:", err)
+        self.assertIn("order-v1-uat", err)
+        self.assertIn("--allow-closed", err)
+        self.assertEqual(path.read_text(encoding="utf-8"), original)
+
+        code, out, err = self.run_main("--track", "order-v103-uat", "--to-chat", "order-new", "--allow-closed")
+        self.assertEqual(code, 0, err)
+        data = json.loads(out)
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["closedTracks"][0]["track"], "order-v103-uat")
+        self.assertEqual(data["closedTracks"][0]["mergedIntoTrack"], "order-v1-uat")
+        self.assertTrue(data["warnings"])
+        self.assertEqual(switch_target.parse_spec(path)[0]["targetChat"], "order-new")
+
+
+class RouteSendTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.specs_dir = Path(self._tmp.name) / "specs"
+        self.specs_dir.mkdir()
+        self._patch(route_send, "SPECS_DIR", self.specs_dir)
+        self.chats = {
+            "order交付": [
+                {"id": "order-chat-1", "title": "订单 UAT 跟进（换壳新会话）", "closed": False, "home": False},
+                {"id": "order-103", "title": "订单 V1.0.3 需求资料梳理", "closed": False, "home": False},
+                {"id": "order-retired", "title": "订单 UAT 跟进【已退役】", "closed": False, "home": False},
+                {"id": "order-archived", "title": "换壳续接：order-v1-uat（归档 20270101）", "closed": False, "home": False},
+                {"id": "order-closed", "title": "旧会话", "closed": True, "home": False},
+            ],
+            "other交付": [
+                {"id": "other-chat-1", "title": "其他项目专属助手", "closed": False, "home": False},
+            ],
+        }
+        self.list_chats = self._patch(
+            route_send, "list_bot_chats", side_effect=lambda bot: copy.deepcopy(self.chats.get(bot, []))
+        )
+        self.send_calls = []
+        self.send_response = {"ok": True, "result": {"messageId": "msg_abc123"}}
+
+        def _send(bot, chat, msg_type, subject, body):
+            self.send_calls.append({"bot": bot, "chat": chat, "type": msg_type, "subject": subject, "body": body})
+            return copy.deepcopy(self.send_response)
+
+        self.send = self._patch(route_send, "send_message", side_effect=_send)
+
+    def _patch(self, target, name, *args, **kwargs):
+        patcher = mock.patch.object(target, name, *args, **kwargs)
+        started = patcher.start()
+        self.addCleanup(patcher.stop)
+        return started
+
+    def write_spec(self, track="order-v1-uat", *, status="active", target_bot="order交付", target_chat="order-chat-1",
+                   extra_targets=None, merged_into=None):
+        meta = {"track": track, "status": status, "targetBot": target_bot, "targetChat": target_chat}
+        if extra_targets is not None:
+            meta["extraTargets"] = extra_targets
+        if merged_into:
+            meta["mergedIntoTrack"] = merged_into
+        text = "```json\n" + json.dumps(meta, ensure_ascii=False, indent=2) + "\n```\n\n## 口径\n"
+        path = self.specs_dir / f"{track}.md"
+        path.write_text(text, encoding="utf-8")
+        return path
+
+    def run_main(self, *args):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = route_send.main(list(args))
+        return code, out.getvalue(), err.getvalue()
+
+    def test_normal_route_sends_and_returns_receipt(self):
+        self.write_spec()
+        code, stdout, err = self.run_main(
+            "--track", "order-v1-uat", "--subject", "测试主题", "--body", "第一行\n第二行", "--json"
+        )
+        self.assertEqual(code, 0, err)
+        data = json.loads(stdout)
+        self.assertTrue(data["ok"])
+        self.assertFalse(data["dryRun"])
+        self.assertEqual(data["targetBot"], "order交付")
+        self.assertEqual(data["targetChat"], "order-chat-1")
+        self.assertEqual(data["chatTitle"], "订单 UAT 跟进（换壳新会话）")
+        self.assertEqual(data["type"], "handoff")
+        self.assertEqual(data["messageId"], "msg_abc123")
+        self.assertEqual(data["targetSource"], "targetChat")
+        self.assertEqual(len(self.send_calls), 1)
+        call = self.send_calls[0]
+        self.assertEqual(call["bot"], "order交付")
+        self.assertEqual(call["chat"], "order-chat-1")
+        self.assertEqual(call["type"], "handoff")
+        self.assertEqual(call["subject"], "测试主题")
+        self.assertEqual(call["body"], "第一行\n第二行")
+
+    def test_dry_run_validates_without_sending(self):
+        self.write_spec()
+        code, stdout, err = self.run_main(
+            "--track", "order-v1-uat", "--subject", "自检", "--body", "自检", "--dry-run", "--json"
+        )
+        self.assertEqual(code, 0, err)
+        data = json.loads(stdout)
+        self.assertTrue(data["dryRun"])
+        self.assertEqual(data["targetChat"], "order-chat-1")
+        self.assertIsNone(data["messageId"])
+        self.list_chats.assert_called_once_with("order交付")
+        self.send.assert_not_called()
+
+    def test_extra_target_key_resolves_alias_string_and_dict(self):
+        self.write_spec(extra_targets={"v103": "order-103"})
+        code, stdout, err = self.run_main(
+            "--track", "order-v1-uat", "--target-key", "v103", "--subject", "v103主题", "--body", "正文"
+        )
+        self.assertEqual(code, 0, err)
+        data = json.loads(stdout)
+        self.assertEqual(data["targetKey"], "v103")
+        self.assertEqual(data["targetSource"], "extraTargets.v103")
+        self.assertEqual(data["targetChat"], "order-103")
+        self.assertEqual(data["chatTitle"], "订单 V1.0.3 需求资料梳理")
+        self.assertEqual(self.send_calls[0]["chat"], "order-103")
+
+        self.write_spec(extra_targets={"v103": {"targetChat": "order-103", "targetBot": "order交付"}})
+        code2, stdout2, err2 = self.run_main(
+            "--track", "order-v1-uat", "--target-key", "v103", "--subject", "v103主题", "--body", "正文", "--dry-run"
+        )
+        self.assertEqual(code2, 0, err2)
+        self.assertEqual(json.loads(stdout2)["targetChat"], "order-103")
+
+    def test_target_key_rejects_raw_uuid_and_unknown_alias(self):
+        self.write_spec(extra_targets={"v103": "order-103"})
+        for bad_key, expect in [
+            ("123e4567-e89b-12d3-a456-426614174000", "禁止手传裸 Chat ID"),
+            ("nope", "可用别名：v103"),
+        ]:
+            with self.subTest(bad_key=bad_key):
+                code, _stdout, err = self.run_main(
+                    "--track", "order-v1-uat", "--target-key", bad_key, "--subject", "s", "--body", "b"
+                )
+                self.assertEqual(code, 2)
+                self.assertIn(expect, err)
+        self.send.assert_not_called()
+
+    def test_retired_archived_and_closed_targets_rejected(self):
+        cases = [
+            ("order-retired", "【已退役】"),
+            ("order-archived", "归档"),
+            ("order-closed", "已关闭"),
+        ]
+        for chat_id, expect in cases:
+            with self.subTest(chat_id=chat_id):
+                self.write_spec(target_chat=chat_id)
+                code, stdout, err = self.run_main(
+                    "--track", "order-v1-uat", "--subject", "s", "--body", "b"
+                )
+                self.assertEqual(code, 2)
+                self.assertIn("ERROR:", err)
+                self.assertIn(expect, err)
+                self.assertEqual(stdout, "")
+        self.send.assert_not_called()
+
+    def test_cross_bot_chat_rejected(self):
+        self.write_spec(target_bot="order交付", target_chat="other-chat-1")
+        code, _stdout, err = self.run_main("--track", "order-v1-uat", "--subject", "s", "--body", "b")
+        self.assertEqual(code, 2)
+        self.assertIn("不属于 Bot「order交付」", err)
+        self.send.assert_not_called()
+
+    def test_closed_merged_track_rejected_with_redirect_hint(self):
+        self.write_spec("order-v103-uat", status="closed", target_chat="order-103", merged_into="order-v1-uat")
+        code, _stdout, err = self.run_main("--track", "order-v103-uat", "--subject", "s", "--body", "b")
+        self.assertEqual(code, 2)
+        self.assertIn("已并入 order-v1-uat", err)
+        self.assertIn("--track order-v1-uat", err)
+        self.assertIn("--target-key", err)
+        self.send.assert_not_called()
+
+    def test_closed_track_without_merge_rejected(self):
+        self.write_spec("old-track", status="closed")
+        code, _stdout, err = self.run_main("--track", "old-track", "--subject", "s", "--body", "b")
+        self.assertEqual(code, 2)
+        self.assertIn("非 active", err)
+        self.send.assert_not_called()
+
+    def test_body_file_reads_content(self):
+        self.write_spec()
+        body_file = Path(self._tmp.name) / "body.md"
+        body_file.write_text("[来源] 群\n[摘要] 内容\n", encoding="utf-8")
+        code, stdout, err = self.run_main(
+            "--track", "order-v1-uat", "--subject", "来自文件", "--body-file", str(body_file)
+        )
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(stdout)["subject"], "来自文件")
+        self.assertEqual(self.send_calls[0]["body"], "[来源] 群\n[摘要] 内容\n")
+
+    def test_empty_body_and_missing_spec_rejected(self):
+        self.write_spec()
+        code, _stdout, err = self.run_main("--track", "order-v1-uat", "--subject", "s", "--body", "   ")
+        self.assertEqual(code, 2)
+        self.assertIn("正文为空", err)
+        code, _stdout, err = self.run_main("--track", "no-such-track", "--subject", "s", "--body", "b")
+        self.assertEqual(code, 2)
+        self.assertIn("未找到轨道档案", err)
+        self.send.assert_not_called()
+
+    def test_placeholder_target_rejected(self):
+        self.write_spec(target_chat="<按上方 JSON targetChat 投递>")
+        code, _stdout, err = self.run_main("--track", "order-v1-uat", "--subject", "s", "--body", "b")
+        self.assertEqual(code, 2)
+        self.assertIn("占位符", err)
+        self.send.assert_not_called()
+
+    def test_body_and_body_file_are_mutually_exclusive(self):
+        self.write_spec()
+        with self.assertRaises(SystemExit) as cm:
+            self.run_main("--track", "order-v1-uat", "--subject", "s", "--body", "b", "--body-file", "/tmp/x")
+        self.assertEqual(cm.exception.code, 2)
+
+    def test_send_message_command_and_message_id_extraction(self):
+        captured = {}
+
+        def _fake_run_json(cmd, timeout=60):
+            captured["cmd"] = cmd
+            body_file = cmd[cmd.index("--body-file") + 1]
+            captured["body"] = Path(body_file).read_text(encoding="utf-8")
+            captured["body_file_exists_during_call"] = Path(body_file).exists()
+            return {"ok": True, "result": {"messageId": "msg_xyz789"}}
+
+        with mock.patch.object(route_send, "run_json", side_effect=_fake_run_json):
+            res = REAL_ROUTE_SEND_MESSAGE("order交付", "order-chat-1", "handoff", "主题", "正文内容")
+
+        self.assertEqual(route_send.extract_message_id(res), "msg_xyz789")
+        cmd = captured["cmd"]
+        self.assertEqual(cmd[cmd.index("--to") + 1], "bot:order交付")
+        self.assertEqual(cmd[cmd.index("--chat") + 1], "order-chat-1")
+        self.assertEqual(cmd[cmd.index("--type") + 1], "handoff")
+        self.assertEqual(cmd[cmd.index("--subject") + 1], "主题")
+        self.assertEqual(cmd[-1], "--json")
+        self.assertEqual(captured["body"], "正文内容")
+        self.assertTrue(captured["body_file_exists_during_call"])
+        self.assertFalse(Path(cmd[cmd.index("--body-file") + 1]).exists())
+
+        # 兼容 message.id / messageIds / relay.messageId / 顶层 messageId
+        self.assertEqual(route_send.extract_message_id({"result": {"message": {"id": "m1"}}}), "m1")
+        self.assertEqual(route_send.extract_message_id({"result": {"messageIds": ["m2"]}}), "m2")
+        self.assertEqual(route_send.extract_message_id({"result": {"relay": {"messageId": "m3"}}}), "m3")
+        self.assertEqual(route_send.extract_message_id({"messageId": "m4"}), "m4")
+        self.assertIsNone(route_send.extract_message_id({"result": {"duplicate": True}}))
 
 
 if __name__ == "__main__":
